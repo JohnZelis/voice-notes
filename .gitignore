@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.DS_Store
+# runtime data never belongs in the repo (it lives on the backend host)
+data/
+*.db
+note-*.webm
+reply-*.mp3

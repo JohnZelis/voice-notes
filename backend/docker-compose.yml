@@ -1,0 +1,23 @@
+services:
+  voice-notes-backend:
+    build: .
+    image: voice-notes-backend
+    container_name: voice-notes-backend
+    restart: unless-stopped
+    ports:
+      # F-2 (Dec 26, 2026): never publish on every interface. VN_BIND is
+      # set at deploy time — the NAS deploy binds the tailnet address
+      # (100.66.163.8) so the service answers on the tailnet only, not
+      # the whole LAN. The default, if VN_BIND is unset, is localhost.
+      - "${VN_BIND:-127.0.0.1}:8765:8765"
+    environment:
+      VN_DATA_DIR: /data
+      # F-2: a real token is required at deploy time; compose refuses to
+      # start without one. The token lives only in the deploy host's
+      # environment / .env on the host — never commit a real token here.
+      VN_TOKEN: "${VN_TOKEN:?VN_TOKEN must be set at deploy time}"
+    volumes:
+      - voice-notes-data:/data
+
+volumes:
+  voice-notes-data:

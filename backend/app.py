@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""Voice Notes backend — a small, dependency-free service.
+
+One job: hold the Voice Notes thread's record and hand it to the two
+clients that use it — John's phone (the PWA front end) and Muse's agent
+pipeline (watcher / woken agent). It is a one-user tool: no accounts, no
+database server. Records live in a SQLite file; audio lives as files.
+
+Record shape is the Voice Notes Space's, field for field:
+  id, kind ('note' | 'status'), status ('waiting' | 'working' | 'replied'),
+  createdAt, repliedAt, durationMs, mimeType, transcript, reply,
+  statusText, triage {class, statement, excerpt, state, flaggedAt} | null
+
+Retention: transcripts and reply text are kept forever; audio (the note
+clip and the reply recording) is kept 30 days, then reads as expired.
+
+Run:  python3 app.py            (env: VN_HOST, VN_PORT, VN_DATA_DIR, VN_TOKEN)
+Auth: VN_TOKEN is REQUIRED — with no token set the server refuses to
+      start (Engineer finding F-2, Dec 26, 2026: an unauthenticated
+      default is not a safe default). Every /api call except /api/health
+      must carry the header  X-VN-Token: <token>.  The token is generated
+      on the host at deploy time and typed into the PWA's settings on
+      the phone. It is never stored in the repo.
+"""
+
+import base64
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOST = os.environ.get("VN_HOST", "0.0.0.0")
+PORT = int(os.environ.get("VN_PORT", "8765"))
+DATA_DIR = os.environ.get("VN_DATA_DIR", "/data")
+TOKEN = os.environ.get("VN_TOKEN", "")
+RETENTION_DAYS = int(os.environ.get("VN_AUDIO_RETENTION_DAYS", "30"))
+MAX_UPLOAD = 25 * 1024 * 1024
+
+AUDIO_DIR = os.path.join(DATA_DIR, "audio")
+DB_PATH = os.path.join(DATA_DIR, "notes.db")
+
+EXT_BY_MIME = {
+    "audio/webm": "webm",
+    "audio/mp4": "m4a",
+    "audio/m4a": "m4a",
+    "audio/ogg": "ogg",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+}
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def ext_for(mime, default="bin"):
+    if not mime:
+        return default
+    return EXT_BY_MIME.get(mime.split(";")[0].strip().lower(), default)
+
+
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    os.makedirs(AUDIO_DIR, exist_ok=True)
+    with db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS notes (
+                id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT 'note',
+                status TEXT NOT NULL DEFAULT 'waiting',
+                created_at TEXT NOT NULL,
+                replied_at TEXT,
+                duration_ms INTEGER,
+                mime_type TEXT,
+                transcript TEXT,
+                reply TEXT,
+                status_text TEXT,
+                triage_json TEXT
+            )
+            """
+        )
+
+
+def note_audio_path(note_id, mime):
+    return os.path.join(AUDIO_DIR, f"note-{note_id}.{ext_for(mime, 'webm')}")
+
+
+def reply_audio_path(note_id, mime):
+    return os.path.join(AUDIO_DIR, f"reply-{note_id}.{ext_for(mime, 'mp3')}")
+
+
+def find_file(prefix, note_id):
+    for name in os.listdir(AUDIO_DIR):
+        if name.startswith(f"{prefix}-{note_id}."):
+            return os.path.join(AUDIO_DIR, name)
+    return None
+
+
+def is_expired(created_at):
+    try:
+        created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return datetime.now(timezone.utc) - created > timedelta(days=RETENTION_DAYS)
+
+
+def row_to_note(row):
+    note_file = find_file("note", row["id"])
+    reply_file = find_file("reply", row["id"])
+    expired = is_expired(row["created_at"])
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "status": row["status"],
+        "createdAt": row["created_at"],
+        "repliedAt": row["replied_at"],
+        "durationMs": row["duration_ms"],
+        "mimeType": row["mime_type"],
+        "transcript": row["transcript"],
+        "reply": row["reply"],
+        "statusText": row["status_text"],
+        "hasNoteAudio": bool(note_file) and not expired,
+        "hasReplyAudio": bool(reply_file) and not expired,
+        "audioExpired": expired,
+        "triage": json.loads(row["triage_json"]) if row["triage_json"] else None,
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    # -- plumbing ---------------------------------------------------------
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    # CORS is an allowlist, not "*": the only browser origin that should
+    # ever read this API is the PWA itself (GitHub Pages in production;
+    # localhost for local development). Agent clients (curl, the Python
+    # pipeline) are not browsers and do not need CORS at all. F-2.
+    ALLOWED_ORIGINS = {
+        "https://johnzelis.github.io",
+        "http://127.0.0.1:8765",
+        "http://localhost:8765",
+    }
+
+    def _cors(self):
+        origin = self.headers.get("Origin", "")
+        if origin in self.ALLOWED_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, X-VN-Token, X-Duration-Ms",
+        )
+
+    def _send_json(self, code, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self._cors()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, code, data, mime):
+        self.send_response(code)
+        self._cors()
+        self.send_header("Content-Type", mime or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _error(self, code, message):
+        self._send_json(code, {"ok": False, "error": message})
+
+    def _authed(self):
+        if not TOKEN:
+            return False  # no token configured ⇒ nobody is authed (F-2)
+        return self.headers.get("X-VN-Token", "") == TOKEN
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_UPLOAD:
+            return None
+        return self.rfile.read(length) if length else b""
+
+    def _read_json(self):
+        raw = self._read_body()
+        if raw is None:
+            return None
+        try:
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    # -- routing ----------------------------------------------------------
+    def do_GET(self):
+        parts = [p for p in self.path.split("?")[0].split("/") if p]
+        if parts == ["api", "health"]:
+            return self._send_json(200, {"ok": True})
+        if not self._authed():
+            return self._error(401, "bad or missing token")
+        if parts == ["api", "notes"]:
+            return self._list_notes()
+        if len(parts) == 3 and parts[:2] == ["api", "notes"]:
+            return self._get_note(parts[2])
+        if len(parts) == 4 and parts[:2] == ["api", "notes"] and parts[3] == "audio":
+            return self._get_audio(parts[2], "note")
+        if len(parts) == 4 and parts[:2] == ["api", "notes"] and parts[3] == "reply-audio":
+            return self._get_audio(parts[2], "reply")
+        return self._error(404, "not found")
+
+    def do_POST(self):
+        parts = [p for p in self.path.split("?")[0].split("/") if p]
+        if not self._authed():
+            return self._error(401, "bad or missing token")
+        if parts == ["api", "notes"]:
+            return self._create_note()
+        if parts == ["api", "status-notes"]:
+            return self._create_status_note()
+        if parts == ["api", "import", "notes"]:
+            return self._import_notes()
+        if len(parts) == 4 and parts[:2] == ["api", "notes"]:
+            action = parts[3]
+            if action == "working":
+                return self._mark_working(parts[2])
+            if action == "reply":
+                return self._post_reply(parts[2])
+            if action == "reply-audio":
+                return self._post_reply_audio(parts[2])
+            if action == "flag":
+                return self._flag(parts[2])
+            if action == "triage-state":
+                return self._triage_state(parts[2])
+        return self._error(404, "not found")
+
+    # -- handlers ---------------------------------------------------------
+    def _list_notes(self):
+        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+        limit = int(params.get("limit", "200"))
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM notes ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        notes = [row_to_note(r) for r in reversed(rows)]
+        return self._send_json(200, {"ok": True, "notes": notes})
+
+    def _fetch_row(self, note_id):
+        try:
+            nid = int(note_id)
+        except (TypeError, ValueError):
+            return None
+        with db() as conn:
+            return conn.execute("SELECT * FROM notes WHERE id = ?", (nid,)).fetchone()
+
+    def _get_note(self, note_id):
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    def _get_audio(self, note_id, which):
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        if is_expired(row["created_at"]):
+            stale = find_file(which, row["id"])
+            if stale:
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
+            return self._error(410, "audio expired (kept 30 days)")
+        path = find_file(which, row["id"])
+        if not path:
+            return self._error(404, "no audio stored")
+        with open(path, "rb") as f:
+            data = f.read()
+        mime = row["mime_type"] if which == "note" else "audio/mpeg"
+        if which == "reply":
+            mime = {
+                "mp3": "audio/mpeg", "m4a": "audio/mp4", "webm": "audio/webm",
+                "ogg": "audio/ogg", "wav": "audio/wav",
+            }.get(path.rsplit(".", 1)[-1], "audio/mpeg")
+        return self._send_bytes(200, data, mime)
+
+    def _create_note(self):
+        body = self._read_body()
+        if body is None:
+            return self._error(413, "upload too large")
+        if not body:
+            return self._error(400, "empty upload")
+        mime = (self.headers.get("Content-Type") or "audio/webm").split(",")[0]
+        duration = self.headers.get("X-Duration-Ms")
+        duration_ms = int(duration) if duration and duration.isdigit() else None
+        created = now_iso()
+        with db() as conn:
+            cur = conn.execute(
+                "INSERT INTO notes (kind, status, created_at, duration_ms, mime_type)"
+                " VALUES ('note', 'waiting', ?, ?, ?)",
+                (created, duration_ms, mime),
+            )
+            note_id = cur.lastrowid
+        with open(note_audio_path(note_id, mime), "wb") as f:
+            f.write(body)
+        row = self._fetch_row(note_id)
+        return self._send_json(201, {"ok": True, "note": row_to_note(row)})
+
+    def _create_status_note(self):
+        payload = self._read_json()
+        if payload is None or not payload.get("statusText"):
+            return self._error(400, "statusText required")
+        with db() as conn:
+            cur = conn.execute(
+                "INSERT INTO notes (kind, status, created_at, status_text)"
+                " VALUES ('status', 'replied', ?, ?)",
+                (now_iso(), payload["statusText"]),
+            )
+            note_id = cur.lastrowid
+        row = self._fetch_row(note_id)
+        return self._send_json(201, {"ok": True, "note": row_to_note(row)})
+
+    def _mark_working(self, note_id):
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        if row["status"] == "waiting":
+            with db() as conn:
+                conn.execute(
+                    "UPDATE notes SET status = 'working' WHERE id = ?", (row["id"],)
+                )
+            row = self._fetch_row(note_id)
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    def _post_reply(self, note_id):
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        payload = self._read_json()
+        if payload is None or "transcript" not in payload or "reply" not in payload:
+            return self._error(400, "transcript and reply required")
+        replied = now_iso()
+        triage_json = row["triage_json"]
+        triage = payload.get("triage")
+        if triage:
+            triage_json = json.dumps({
+                "class": triage.get("class"),
+                "statement": triage.get("statement"),
+                "excerpt": triage.get("excerpt"),
+                "state": "flagged",
+                "flaggedAt": replied,
+            })
+        with db() as conn:
+            conn.execute(
+                "UPDATE notes SET status = 'replied', replied_at = ?,"
+                " transcript = ?, reply = ?, triage_json = ? WHERE id = ?",
+                (replied, payload["transcript"], payload["reply"],
+                 triage_json, row["id"]),
+            )
+        audio_b64 = payload.get("replyAudioBase64")
+        if audio_b64:
+            self._store_reply_audio(
+                row["id"], audio_b64, payload.get("replyAudioMimeType"))
+        row = self._fetch_row(note_id)
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    def _store_reply_audio(self, note_id, audio_b64, mime):
+        try:
+            data = base64.b64decode(audio_b64)
+        except (ValueError, TypeError):
+            return False
+        old = find_file("reply", note_id)
+        if old:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        with open(reply_audio_path(note_id, mime or "audio/mpeg"), "wb") as f:
+            f.write(data)
+        return True
+
+    def _post_reply_audio(self, note_id):
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        payload = self._read_json()
+        if payload is None or not payload.get("audioBase64"):
+            return self._error(400, "audioBase64 required")
+        if not self._store_reply_audio(
+                row["id"], payload["audioBase64"], payload.get("mimeType")):
+            return self._error(400, "audioBase64 not decodable")
+        row = self._fetch_row(note_id)
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    def _flag(self, note_id):
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        if row["triage_json"]:
+            return self._error(409, "note already carries a triage flag")
+        payload = self._read_json()
+        if payload is None or not payload.get("class"):
+            return self._error(400, "class, statement and excerpt required")
+        triage = {
+            "class": payload.get("class"),
+            "statement": payload.get("statement"),
+            "excerpt": payload.get("excerpt"),
+            "state": payload.get("state", "flagged"),
+            "flaggedAt": now_iso(),
+        }
+        with db() as conn:
+            conn.execute(
+                "UPDATE notes SET triage_json = ? WHERE id = ?",
+                (json.dumps(triage), row["id"]),
+            )
+        row = self._fetch_row(note_id)
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    def _triage_state(self, note_id):
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        if not row["triage_json"]:
+            return self._error(409, "note carries no triage flag")
+        payload = self._read_json()
+        state = (payload or {}).get("state")
+        if state not in ("flagged", "picked_up", "done"):
+            return self._error(400, "state must be flagged, picked_up or done")
+        triage = json.loads(row["triage_json"])
+        triage["state"] = state
+        with db() as conn:
+            conn.execute(
+                "UPDATE notes SET triage_json = ? WHERE id = ?",
+                (json.dumps(triage), row["id"]),
+            )
+        row = self._fetch_row(note_id)
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    def _import_notes(self):
+        payload = self._read_json()
+        if payload is None or not isinstance(payload.get("notes"), list):
+            return self._error(400, "notes array required")
+        imported = []
+        for item in payload["notes"]:
+            triage_json = (
+                json.dumps(item["triage"]) if item.get("triage") else None
+            )
+            with db() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO notes (id, kind, status, created_at,"
+                    " replied_at, duration_ms, mime_type, transcript, reply,"
+                    " status_text, triage_json)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        item["id"], item.get("kind", "note"),
+                        item.get("status", "replied"), item["createdAt"],
+                        item.get("repliedAt"), item.get("durationMs"),
+                        item.get("mimeType"), item.get("transcript"),
+                        item.get("reply"), item.get("statusText"), triage_json,
+                    ),
+                )
+            if item.get("noteAudioBase64"):
+                with open(
+                    note_audio_path(item["id"], item.get("mimeType")), "wb"
+                ) as f:
+                    f.write(base64.b64decode(item["noteAudioBase64"]))
+            if item.get("replyAudioBase64"):
+                self._store_reply_audio(
+                    item["id"], item["replyAudioBase64"],
+                    item.get("replyAudioMimeType"),
+                )
+            imported.append(item["id"])
+        return self._send_json(200, {"ok": True, "imported": imported})
+
+
+def main():
+    if not TOKEN:
+        sys.exit(
+            "VN_TOKEN is not set — refusing to start. The backend never "
+            "runs unauthenticated (F-2); set VN_TOKEN at deploy time."
+        )
+    init_db()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"voice-notes backend on {HOST}:{PORT}, data dir {DATA_DIR}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

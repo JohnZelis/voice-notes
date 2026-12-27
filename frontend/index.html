@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1c1a17">
+<title>Voice Notes</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header id="topbar">
+    <div class="title">Voice Notes</div>
+    <div id="connState" class="conn">not set up</div>
+    <button id="settingsBtn" class="ghost" type="button">Settings</button>
+  </header>
+
+  <div id="setupBanner" class="banner" hidden>
+    No backend address yet. Add it in Settings — recording still works,
+    and a take is kept safe on this device until it can be sent.
+  </div>
+
+  <div id="recoveredSlot"></div>
+  <div id="resumeSlot"></div>
+
+  <main id="thread" aria-live="polite"></main>
+
+  <footer id="composer">
+    <div id="reviewRow" hidden>
+      <button id="previewBtn" class="pill" type="button">&#9654; Hear it</button>
+      <span id="reviewDur" class="dur"></span>
+      <span class="spacer"></span>
+      <button id="discardBtn" class="pill danger" type="button">Discard</button>
+      <button id="sendBtn" class="pill primary" type="button">Send</button>
+    </div>
+    <div id="recordRow">
+      <button id="micBtn" type="button" aria-label="Record a voice note">&#127908;</button>
+      <div id="recStatus">Tap the mic, talk, tap again to stop</div>
+    </div>
+    <div id="diag" class="diag"></div>
+  </footer>
+
+  <section id="settingsPanel" hidden>
+    <h2>Settings</h2>
+    <label>Backend address
+      <input id="baseUrlInput" type="url" inputmode="url" autocomplete="off"
+             placeholder="https://your-backend.example:8765">
+    </label>
+    <label>Token (the backend always asks for one)
+      <input id="tokenInput" type="password" autocomplete="off" placeholder="required">
+    </label>
+    <div class="row">
+      <button id="testBtn" class="pill" type="button">Test connection</button>
+      <span id="testResult"></span>
+    </div>
+    <div class="row">
+      <button id="saveSettingsBtn" class="pill primary" type="button">Save</button>
+      <button id="closeSettingsBtn" class="pill" type="button">Close</button>
+    </div>
+    <p class="fineprint">Settings live only on this device. Nothing here is
+      sent anywhere except the backend address you set.</p>
+  </section>
+
+<script src="app.js"></script>
+</body>
+</html>
