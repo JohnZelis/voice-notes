@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#1c1a17">
-<title>Voice Notes — live uplink test</title>
+<title>Buzz — live uplink test</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -51,7 +51,7 @@
      box at the shop, over the real path the live mode will use. Tap
      Start, talk normally for about two minutes, and that's it — the
      test finishes on its own at 120 pieces. Nothing here changes the
-     Voice Notes app; the recording stays in a throwaway test store.</p>
+     Buzz app; the recording stays in a throwaway test store.</p>
 
   <label>Test intake address (filled in from the app's settings)
     <input id="intakeUrl" type="url" inputmode="url" autocomplete="off">
@@ -166,7 +166,7 @@ async function sendChunk(blob) {
 async function start() {
   if (!settings || !settings.token) {
     $('status').innerHTML = '<span class="bad">No saved settings found on this copy. ' +
-      'Open the Voice Notes app once on this phone (Settings filled in), then come back to this page.</span>';
+      'Open the Buzz app once on this phone (Settings filled in), then come back to this page.</span>';
     return;
   }
   $('startBtn').disabled = true;
