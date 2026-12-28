@@ -18,7 +18,8 @@ Run:  python3 app.py            (env: VN_HOST, VN_PORT, VN_DATA_DIR, VN_TOKEN)
 Auth: VN_TOKEN is REQUIRED — with no token set the server refuses to
       start (Engineer finding F-2, Dec 26, 2026: an unauthenticated
       default is not a safe default). Every /api call except /api/health
-      must carry the header  X-VN-Token: <token>.  The token is generated
+      and /api/waiting (a bare waiting-count, no content) must carry the
+      header  X-VN-Token: <token>.  The token is generated
       on the host at deploy time and typed into the PWA's settings on
       the phone. It is never stored in the repo.
 """
@@ -83,12 +84,24 @@ def init_db():
                 duration_ms INTEGER,
                 mime_type TEXT,
                 transcript TEXT,
+                transcript_source TEXT,
+                transcript_at TEXT,
+                transcript_superseded TEXT,
                 reply TEXT,
                 status_text TEXT,
                 triage_json TEXT
             )
             """
         )
+        # Migration for stores created before the transcriber build
+        # (Dec 27, 2026): transcript provenance columns (Skeptic C1).
+        # Additive only — old rows keep NULL provenance, old code ignores
+        # the columns entirely.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(notes)")}
+        for col in ("transcript_source", "transcript_at",
+                    "transcript_superseded"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE notes ADD COLUMN {col} TEXT")
 
 
 def note_audio_path(note_id, mime):
@@ -127,6 +140,12 @@ def row_to_note(row):
         "durationMs": row["duration_ms"],
         "mimeType": row["mime_type"],
         "transcript": row["transcript"],
+        "transcriptSource": row["transcript_source"],
+        "transcriptAt": row["transcript_at"],
+        "transcriptSuperseded": (
+            json.loads(row["transcript_superseded"])
+            if row["transcript_superseded"] else None
+        ),
         "reply": row["reply"],
         "statusText": row["status_text"],
         "hasNoteAudio": bool(note_file) and not expired,
@@ -215,6 +234,12 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in self.path.split("?")[0].split("/") if p]
         if parts == ["api", "health"]:
             return self._send_json(200, {"ok": True})
+        if parts == ["api", "waiting"]:
+            with db() as conn:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM notes WHERE status = 'waiting'"
+                ).fetchone()[0]
+            return self._send_json(200, {"ok": True, "waiting": count})
         if not self._authed():
             return self._error(401, "bad or missing token")
         if parts == ["api", "notes"]:
@@ -241,6 +266,8 @@ class Handler(BaseHTTPRequestHandler):
             action = parts[3]
             if action == "working":
                 return self._mark_working(parts[2])
+            if action == "transcript":
+                return self._post_transcript(parts[2])
             if action == "reply":
                 return self._post_reply(parts[2])
             if action == "reply-audio":
@@ -350,6 +377,30 @@ class Handler(BaseHTTPRequestHandler):
             row = self._fetch_row(note_id)
         return self._send_json(200, {"ok": True, "note": row_to_note(row)})
 
+    def _post_transcript(self, note_id):
+        # The NAS sidecar's one write (Engineer design D4, Dec 27, 2026):
+        # set the transcript ONLY if it is still null, and record who
+        # wrote it and when (Skeptic C1). A second write returns 409 and
+        # changes nothing — the correction path is the reply POST below,
+        # never a rewrite here.
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        payload = self._read_json()
+        transcript = (payload or {}).get("transcript")
+        if not isinstance(transcript, str) or not transcript.strip():
+            return self._error(400, "transcript required")
+        if row["transcript"] is not None:
+            return self._error(409, "transcript already set")
+        with db() as conn:
+            conn.execute(
+                "UPDATE notes SET transcript = ?, transcript_source ="
+                " 'sidecar', transcript_at = ? WHERE id = ?",
+                (transcript, now_iso(), row["id"]),
+            )
+        row = self._fetch_row(note_id)
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
     def _post_reply(self, note_id):
         row = self._fetch_row(note_id)
         if row is None:
@@ -368,12 +419,38 @@ class Handler(BaseHTTPRequestHandler):
                 "state": "flagged",
                 "flaggedAt": replied,
             })
+        # C1 (Skeptic, Dec 27, 2026): the reply-carried transcript is
+        # authoritative. When it differs from a transcript already on the
+        # note (in practice the sidecar's), the reply's text supersedes —
+        # and the supersede is recorded, not silent: the old text, its
+        # source and its write time move to transcript_superseded, and
+        # the note's provenance becomes the worker's. When the texts
+        # agree, the existing provenance stands (the reply confirms the
+        # sidecar's write; nothing is rewritten).
+        new_transcript = payload["transcript"]
+        old_transcript = row["transcript"]
+        t_source = row["transcript_source"]
+        t_at = row["transcript_at"]
+        t_superseded = row["transcript_superseded"]
+        if old_transcript is None:
+            t_source, t_at = "worker", replied
+        elif new_transcript != old_transcript:
+            t_superseded = json.dumps({
+                "transcript": old_transcript,
+                "source": t_source,
+                "at": t_at,
+                "supersededAt": replied,
+                "supersededBy": "worker-reply",
+            })
+            t_source, t_at = "worker", replied
         with db() as conn:
             conn.execute(
                 "UPDATE notes SET status = 'replied', replied_at = ?,"
-                " transcript = ?, reply = ?, triage_json = ? WHERE id = ?",
-                (replied, payload["transcript"], payload["reply"],
-                 triage_json, row["id"]),
+                " transcript = ?, transcript_source = ?,"
+                " transcript_at = ?, transcript_superseded = ?,"
+                " reply = ?, triage_json = ? WHERE id = ?",
+                (replied, new_transcript, t_source, t_at, t_superseded,
+                 payload["reply"], triage_json, row["id"]),
             )
         audio_b64 = payload.get("replyAudioBase64")
         if audio_b64:

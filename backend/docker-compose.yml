@@ -10,6 +10,10 @@ services:
       # (100.66.163.8) so the service answers on the tailnet only, not
       # the whole LAN. The default, if VN_BIND is unset, is localhost.
       - "${VN_BIND:-127.0.0.1}:8765:8765"
+      # Dec 27, 2026: loopback publish added on the NAS so Tailscale
+      # Serve (and the sidecar's host-side checks) can reach the
+      # backend at 127.0.0.1:8765. Loopback only — no new exposure.
+      - "127.0.0.1:8765:8765"
     environment:
       VN_DATA_DIR: /data
       # F-2: a real token is required at deploy time; compose refuses to
@@ -19,5 +23,31 @@ services:
     volumes:
       - voice-notes-data:/data
 
+  # The NAS-resident transcriber (Engineer design D1, Dec 27, 2026):
+  # polls the backend through its API only, transcribes notes that have
+  # no transcript yet with a resident faster-whisper model, and stores
+  # the text via POST /api/notes/<id>/transcript. It publishes no port
+  # and touches no volume of the backend's.
+  voice-notes-transcriber:
+    build: ./transcriber
+    image: voice-notes-transcriber
+    container_name: voice-notes-transcriber
+    restart: unless-stopped
+    depends_on:
+      - voice-notes-backend
+    environment:
+      VN_BACKEND_URL: http://voice-notes-backend:8765
+      VN_CPU_THREADS: "10"
+      # Same token as the backend, injected from the deploy .env.
+      VN_TOKEN: "${VN_TOKEN:?VN_TOKEN must be set at deploy time}"
+    volumes:
+      # D2: HF model cache — reload from disk on restart, never
+      # re-download. C2: attempt state (capped note ids) persists
+      # across restarts on its own volume.
+      - voice-notes-hf-cache:/models
+      - voice-notes-transcriber-state:/state
+
 volumes:
   voice-notes-data:
+  voice-notes-hf-cache:
+  voice-notes-transcriber-state:
