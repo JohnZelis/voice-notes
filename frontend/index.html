@@ -4,15 +4,29 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#1c1a17">
-<title>Voice Notes</title>
+<meta name="apple-mobile-web-app-title" content="Buzz">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Buzz</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon-192.png">
-<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="apple-touch-startup-image" href="startup-1320x2868.png" media="(device-width: 440px) and (device-height: 956px) and (-webkit-device-pixel-ratio: 3)">
+<link rel="apple-touch-startup-image" href="startup-1290x2796.png" media="(device-width: 430px) and (device-height: 932px) and (-webkit-device-pixel-ratio: 3)">
+<link rel="apple-touch-startup-image" href="startup-1284x2778.png" media="(device-width: 428px) and (device-height: 926px) and (-webkit-device-pixel-ratio: 3)">
+<link rel="apple-touch-startup-image" href="startup-1242x2688.png" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 3)">
+<link rel="apple-touch-startup-image" href="startup-1206x2622.png" media="(device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3)">
+<link rel="apple-touch-startup-image" href="startup-1179x2556.png" media="(device-width: 393px) and (device-height: 852px) and (-webkit-device-pixel-ratio: 3)">
+<link rel="apple-touch-startup-image" href="startup-1170x2532.png" media="(device-width: 390px) and (device-height: 844px) and (-webkit-device-pixel-ratio: 3)">
+<link rel="apple-touch-startup-image" href="startup-1125x2436.png" media="(device-width: 375px) and (device-height: 812px) and (-webkit-device-pixel-ratio: 3)">
+<link rel="apple-touch-startup-image" href="startup-1080x2340.png" media="(device-width: 360px) and (device-height: 780px) and (-webkit-device-pixel-ratio: 3)">
+<link rel="apple-touch-startup-image" href="startup-828x1792.png" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 2)">
+<link rel="apple-touch-startup-image" href="startup-750x1334.png" media="(device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2)">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header id="topbar">
-    <div class="title">Voice Notes</div>
+    <div class="title">Buzz</div>
     <div id="connState" class="conn">not set up</div>
     <button id="settingsBtn" class="ghost" type="button">Settings</button>
   </header>
@@ -24,8 +38,16 @@
 
   <div id="recoveredSlot"></div>
   <div id="resumeSlot"></div>
+  <div id="pushAskSlot"></div>
+
+  <div id="emptyState" hidden>
+    This is our voice thread.<br>
+    Tap the mic and talk — I'll answer here, in my voice.
+  </div>
 
   <main id="thread" aria-live="polite"></main>
+
+  <button id="unheardPill" type="button" hidden></button>
 
   <footer id="composer">
     <div id="reviewRow" hidden>
@@ -39,6 +61,7 @@
       <button id="micBtn" type="button" aria-label="Record a voice note">&#127908;</button>
       <div id="recStatus">Tap the mic, talk, tap again to stop</div>
     </div>
+    <div id="levelMeter" aria-hidden="true"></div>
     <div id="diag" class="diag"></div>
   </footer>
 
@@ -56,6 +79,13 @@
     <label>Token (the backend always asks for one)
       <input id="tokenInput" type="password" autocomplete="off" placeholder="required">
     </label>
+    <div class="pushrow">
+      <div class="pushtext">
+        <div>Reply alerts</div>
+        <div id="pushState" class="pushstate"></div>
+      </div>
+      <button id="pushToggle" class="pill" type="button">Turn on</button>
+    </div>
     <div class="row">
       <button id="testBtn" class="pill" type="button">Test connection</button>
       <span id="testResult"></span>
@@ -66,6 +96,7 @@
     </div>
     <p class="fineprint">Settings live only on this device. Nothing here is
       sent anywhere except the backend address you set.</p>
+    <div id="diagSettings" class="diag"></div>
   </section>
 
 <script src="app.js"></script>

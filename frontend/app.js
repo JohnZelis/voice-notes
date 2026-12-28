@@ -12,9 +12,11 @@ var LS_SETTINGS = 'vn.settings';
 var LS_HEARD = 'vn.heard';
 var LS_PROGRESS = 'vn.playProgress';
 var LS_BOOT = 'vn.bootCount';
+var LS_FOLD = 'vn.foldOpen';
 
 var settings = loadJson(LS_SETTINGS, { baseUrl: '', token: '' });
 var heard = loadJson(LS_HEARD, {});
+var foldOpen = loadJson(LS_FOLD, {});   // Build 6 (B-4): long replies John opened
 var bootCount = (parseInt(localStorage.getItem(LS_BOOT) || '0', 10) || 0) + 1;
 localStorage.setItem(LS_BOOT, String(bootCount));
 
@@ -78,6 +80,11 @@ async function fetchNotes() {
     backendOk = true;
     notes = data.notes || [];
     renderThread();
+    // Build 7 (§2, writer 1): whenever the app is touched, the badge
+    // is set from the device's own count — the authority — and the
+    // heard set syncs to the backend when it has moved.
+    setBadge(unheardReplies().length);
+    syncHeard();
     clearWaitingBannerIfDone();
     checkAutoSpeak();
     maybeResumePlayback();
@@ -210,6 +217,69 @@ function playRecStartBlip() {
 }
 function playRecStopBlip() { playBlip(520, 340, 0.06, 80); }
 
+// ------------------------------------------------------- level meter (S-5)
+// While recording, a row of bars carries John's real mic levels — a
+// scrolling history of the actual stream's RMS, tapped through an
+// AnalyserNode. Real levels or nothing: if the tap can't be built,
+// no meter shows. Speaking into a machine vs being listened to is
+// the whole difference this makes.
+var meterNodes = null, meterTap = null, meterRAF = 0, meterHist = [];
+function initLevelMeter() {
+  var m = $('levelMeter');
+  if (!m || meterNodes) return;
+  meterNodes = [];
+  for (var i = 0; i < 42; i++) {
+    var s = document.createElement('span');
+    m.appendChild(s);
+    meterNodes.push(s);
+  }
+}
+function startLevelMeter() {
+  initLevelMeter();
+  var m = $('levelMeter');
+  if (!m || !meterNodes || !stream) return;
+  try {
+    unlockAudio();
+    if (!audioCtx) return;
+    var src = audioCtx.createMediaStreamSource(stream);
+    var an = audioCtx.createAnalyser();
+    an.fftSize = 512;
+    src.connect(an);
+    meterTap = { src: src, an: an, data: new Uint8Array(an.fftSize) };
+    meterHist = [];
+    m.classList.add('show');
+    var loop = function () {
+      if (!meterTap) return;
+      meterTap.an.getByteTimeDomainData(meterTap.data);
+      var sum = 0;
+      for (var i = 0; i < meterTap.data.length; i++) {
+        var v = (meterTap.data[i] - 128) / 128;
+        sum += v * v;
+      }
+      var rms = Math.sqrt(sum / meterTap.data.length);
+      meterHist.push(rms);
+      if (meterHist.length > meterNodes.length) meterHist.shift();
+      for (var j = 0; j < meterNodes.length; j++) {
+        var val = meterHist[j] || 0;
+        meterNodes[j].style.height =
+          Math.max(2, Math.min(22, 2 + val * 90)) + 'px';
+      }
+      meterRAF = requestAnimationFrame(loop);
+    };
+    loop();
+  } catch (e) { meterTap = null; }
+}
+function stopLevelMeter() {
+  if (meterRAF) cancelAnimationFrame(meterRAF);
+  meterRAF = 0;
+  if (meterTap) {
+    try { meterTap.src.disconnect(); } catch (e) {}
+    meterTap = null;
+  }
+  var m = $('levelMeter');
+  if (m) m.classList.remove('show');
+}
+
 // ---------------------------------------------------------------- recorder
 var stream = null, recorder = null, recChunks = [], recBuffers = [];
 var recMime = '', recStartedAt = 0, recTimer = null;
@@ -274,6 +344,8 @@ async function startRecording() {
   recorder.onstop = onRecordStop;
   recorder.start(250);
   playRecStartBlip();
+  startLevelMeter();
+  acquireWakeLock();
   $('micBtn').classList.add('recording');
   $('micBtn').innerHTML = '&#9632;';
   setRecStatus('Recording 0:00 — tap to stop & send', true);
@@ -287,6 +359,8 @@ function stopRecording() {
 }
 function onRecordStop() {
   playRecStopBlip();
+  stopLevelMeter();
+  releaseWakeLock();
   clearInterval(recTimer); recTimer = null;
   $('micBtn').classList.remove('recording');
   $('micBtn').innerHTML = '&#127908;';
@@ -308,6 +382,11 @@ async function sendTake(blob, durationMs) {
   if (!res.ok) throw new Error('send failed: backend ' + res.status);
   var data = await res.json();
   if (data.note && data.note.id != null) seenPending.add(data.note.id);
+  // Build 7 (Skeptic C4): the ask-card counter — successful sends
+  // only, from this code's first run onward.
+  sentCount++;
+  localStorage.setItem(LS_SENT, String(sentCount));
+  maybeShowPushAsk();
   return data;
 }
 $('micBtn').addEventListener('click', function () {
@@ -410,21 +489,117 @@ function chipHtml(triage) {
   else { text = '→ In main chat · ' + label; }
   return '<div class="' + cls + '">' + esc(text) + '</div>';
 }
+// Build 6: bumped whenever the render shape changes, so an upgrade
+// re-renders every note once instead of leaving stale DOM behind.
+var RENDER_V = 'b6';
 function noteSignature(n) {
   // Build 5: the image fields ride the signature — hasReplyImage and
   // the dimensions per the design §3, and replyImageAt per Skeptic
   // C6: a REPLACED image with the same presence and dimensions must
   // still re-render, and only the landing stamp changes then.
-  return JSON.stringify([n.status, n.transcript, n.reply, n.hasNoteAudio,
+  // Build 6: the heard flag (S-2's dot clears without a data change)
+  // and the fold state (B-4) ride along for the same reason.
+  return JSON.stringify([RENDER_V, n.status, n.transcript, n.reply, n.hasNoteAudio,
     n.hasReplyAudio, n.audioExpired, n.statusText, n.repliedAt,
     n.kind, n.hasReplyImage, n.replyImageWidth, n.replyImageHeight,
     n.replyImageAt,
+    n.reply && heard[n.id] ? 'heard' : '',
+    n.reply && foldOpen[n.id] ? 'open' : '',
     n.triage ? [n.triage.class, n.triage.state] : null]);
 }
 function clipButtonHtml(kind, durMs) {
   var label = kind === 'note' ? '▶ Voice note' : "▶ Muse's voice";
   return '<button class="clipbtn" type="button">' + label +
     (durMs ? ' · ' + esc(fmtDur(durMs)) : '') + '</button>';
+}
+// ------------------------------------------------------- reply text (Build 6)
+// B-2: a reply renders as sentence spans so playback can walk a soft
+// highlight through it. The timing is an estimate by sentence length —
+// there are no word timestamps, and the render says so by staying at
+// sentence grain, never finer. B-4: a long reply folds to its first
+// stretch with a Read more line — one tap opens it fully, remembered
+// per note; the fold never applies to John's own transcripts.
+var FOLD_LIMIT = 600, FOLD_SHOW = 300;
+function splitSentences(text) {
+  var parts = String(text || '').split(/(?<=[.!?…])\s+/);
+  return parts.filter(function (s) { return s.length; });
+}
+function replyTextHtml(n) {
+  var text = n.reply || '';
+  if (text.length > FOLD_LIMIT && !foldOpen[n.id]) {
+    var cut = text.slice(0, FOLD_SHOW);
+    var sp = cut.lastIndexOf(' ');
+    if (sp > 120) cut = cut.slice(0, sp);
+    return '<div class="replytext folded">' + esc(cut) + '…' +
+      '<div class="fade"></div></div>' +
+      '<button class="readmore" type="button">Read more</button>';
+  }
+  var sents = splitSentences(text);
+  if (sents.length < 2) return '<div class="replytext">' + esc(text) + '</div>';
+  return '<div class="replytext">' + sents.map(function (s) {
+    return '<span class="sent">' + esc(s) + '</span>';
+  }).join(' ') + '</div>';
+}
+function sentenceFractions(text) {
+  // Cumulative character-share boundaries per sentence: sentence i
+  // owns the stretch of the recording proportional to its length.
+  var sents = splitSentences(text);
+  var total = sents.reduce(function (a, s) { return a + s.length + 1; }, 0) || 1;
+  var acc = 0;
+  return sents.map(function (s) {
+    var start = acc / total;
+    acc += s.length + 1;
+    return { start: start, end: acc / total };
+  });
+}
+function updateSentenceHighlight(n, audio, durSecs) {
+  var entry = noteEls.get(n.id);
+  if (!entry || !durSecs || !isFinite(durSecs)) return;
+  var spans = entry.root.querySelectorAll('.sent');
+  if (!spans.length) return;
+  var fracs = sentenceFractions(n.reply);
+  var f = audio.currentTime / durSecs;
+  for (var i = 0; i < spans.length; i++) {
+    var on = fracs[i] && f >= fracs[i].start && f < fracs[i].end;
+    spans[i].classList.toggle('cursent', !!on);
+  }
+}
+function clearSentenceHighlight(noteId) {
+  var entry = noteEls.get(noteId);
+  if (!entry) return;
+  entry.root.querySelectorAll('.sent').forEach(function (s) {
+    s.classList.remove('cursent');
+  });
+}
+// S-3: the waiting/working line ticks — a live elapsed turns a frozen
+// sentence ("is it stuck?") into information ("still coming, 0:12").
+function stepsText(state, sinceIso) {
+  var label = state === 'working' ? 'Muse is answering…' : 'Waiting for Muse…';
+  var t = new Date(sinceIso).getTime();
+  if (isNaN(t)) return label;
+  return label + ' ' + fmtDur(Date.now() - t);
+}
+function tickSteps() {
+  var thread = $('thread');
+  if (!thread || !thread.querySelectorAll) return;
+  thread.querySelectorAll('.steps').forEach(function (el) {
+    if (el.vnSince) el.textContent = stepsText(el.vnState, el.vnSince);
+  });
+}
+// S-1: day dividers — the thread gains a spine. Labels are the day's
+// own name (Today / Yesterday / Tue, Dec 23), recomputed each render.
+var dayDividers = new Map();   // dayKey -> element
+function dayKeyOf(iso) {
+  var d = new Date(iso);
+  return d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate();
+}
+function dayLabelOf(iso) {
+  var d = new Date(iso);
+  var now = new Date();
+  var yest = new Date(now.getTime() - 86400000);
+  if (dayKeyOf(iso) === dayKeyOf(now.toISOString())) return 'Today';
+  if (dayKeyOf(iso) === dayKeyOf(yest.toISOString())) return 'Yesterday';
+  return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
 }
 // ------------------------------------------------------- pictures (Build 5)
 // A reply may carry one picture inline (the Engineer's images design,
@@ -517,14 +692,14 @@ function buildNoteEl(n) {
   var chipWrap = document.createElement('div');
   chipWrap.innerHTML = chipHtml(n.triage);
   if (chipWrap.firstChild) mine.appendChild(chipWrap.firstChild);
-  if (n.status === 'waiting') {
+  if (n.status === 'waiting' || n.status === 'working') {
+    // S-3: the line ticks (see tickSteps) — vnSince/vnState carry the
+    // metadata the 1-second updater needs.
     var st = document.createElement('div');
-    st.className = 'steps'; st.textContent = 'Waiting for Muse…';
+    st.className = 'steps';
+    st.vnSince = n.createdAt; st.vnState = n.status;
+    st.textContent = stepsText(n.status, n.createdAt);
     mine.appendChild(st);
-  } else if (n.status === 'working') {
-    var st2 = document.createElement('div');
-    st2.className = 'steps'; st2.textContent = 'Muse is answering…';
-    mine.appendChild(st2);
   }
   root.appendChild(mine);
 
@@ -537,7 +712,7 @@ function buildNoteEl(n) {
     // when line. The image block leads when the reply carries one.
     var rInner = '';
     if (n.hasReplyImage) rInner += imageBlockHtml(n);
-    rInner += '<div>' + esc(n.reply) + '</div>';
+    rInner += replyTextHtml(n);
     if (n.audioExpired) {
       rInner += '<div class="expired" style="margin-top:6px">Reply audio expired — kept for 30 days</div>';
     } else if (n.hasReplyAudio) {
@@ -551,10 +726,20 @@ function buildNoteEl(n) {
       var elapsed = fmtElapsed(new Date(n.repliedAt) - new Date(n.createdAt));
       if (elapsed) whenText += ' · answered in ' + elapsed;
     }
-    rInner += '<div class="when">' + esc(whenText) + '</div>';
+    // S-2: the unheard dot — a reply John hasn't heard in full says
+    // so at a glance. (A standalone picture's caption has no voice to
+    // hear; it never wears the dot — that branch returns earlier.)
+    var dot = heard[n.id] ? '' : '<span class="unheard-dot"></span>';
+    rInner += '<div class="when">' + dot + esc(whenText) + '</div>';
     rb.innerHTML = rInner;
     theirs.appendChild(rb);
     root.appendChild(theirs);
+    var more = root.querySelector('.readmore');
+    if (more) more.addEventListener('click', function () {
+      foldOpen[n.id] = true;
+      saveJson(LS_FOLD, foldOpen);
+      renderThread();
+    });
     var rHolder = root.querySelector('[data-img]');
     if (rHolder) loadNoteImage(rHolder, n);
   }
@@ -575,6 +760,7 @@ function wireClipButtons(root, n) {
 function releaseLoadedClip() {
   if (!loadedClip) return;
   try { loadedClip.audio.pause(); } catch (e) {}
+  clearSentenceHighlight(loadedClip.noteId);
   URL.revokeObjectURL(loadedClip.url);
   var prev = noteEls.get(loadedClip.noteId);
   if (prev) {
@@ -587,6 +773,126 @@ function releaseLoadedClip() {
   }
   loadedClip = null;
 }
+// ------------------------------------------------------- the player (Build 6, B-1)
+// Our own player, in the app's language: a round play/pause button, a
+// row of bars computed from the actual audio, a sweep as it plays,
+// tap-to-seek on the bars, and a speed chip for re-listening. It
+// replaces the browser's native player everywhere a clip plays in the
+// thread. Judged by what this conversation needs — hearing a reply
+// again, finding the one sentence — not by any other app's shape.
+var PEAK_BARS = 42;
+var peaksCache = {};   // "id:which" -> [0..1] peaks (this page session)
+async function computePeaks(blob, key) {
+  if (peaksCache[key]) return peaksCache[key];
+  try {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!audioCtx) audioCtx = new AC();
+    var buf = await blob.arrayBuffer();
+    var decoded = await audioCtx.decodeAudioData(buf.slice(0));
+    var ch = decoded.getChannelData(0);
+    var peaks = [];
+    var per = Math.max(1, Math.floor(ch.length / PEAK_BARS));
+    for (var i = 0; i < PEAK_BARS; i++) {
+      var max = 0;
+      for (var j = i * per; j < Math.min(ch.length, (i + 1) * per); j += 16) {
+        var v = Math.abs(ch[j]);
+        if (v > max) max = v;
+      }
+      peaks.push(max);
+    }
+    peaksCache[key] = peaks;
+    return peaks;
+  } catch (e) { return null; }   // undecodable here — flat bars, player still works
+}
+function buildPlayer(holder, n, which, blob, url, audio, opts) {
+  opts = opts || {};
+  var key = n.id + ':' + which;
+  holder.innerHTML = '';
+  var wrap = document.createElement('div');
+  wrap.className = 'player';
+  var btn = document.createElement('button');
+  btn.className = 'pbtn'; btn.type = 'button';
+  btn.setAttribute('aria-label', 'Play or pause');
+  btn.textContent = '▶';
+  var wave = document.createElement('div');
+  wave.className = 'wave';
+  var bars = [];
+  for (var i = 0; i < PEAK_BARS; i++) {
+    var s = document.createElement('span');
+    s.style.height = '22%';
+    wave.appendChild(s);
+    bars.push(s);
+  }
+  var time = document.createElement('span');
+  time.className = 'ptime';
+  var speed = document.createElement('button');
+  speed.className = 'speed'; speed.type = 'button';
+  speed.textContent = '1×';
+  wrap.appendChild(btn); wrap.appendChild(wave);
+  wrap.appendChild(time); wrap.appendChild(speed);
+  holder.appendChild(wrap);
+
+  var speeds = [1, 1.5, 2], speedIdx = 0;
+  speed.addEventListener('click', function () {
+    speedIdx = (speedIdx + 1) % speeds.length;
+    audio.playbackRate = speeds[speedIdx];
+    speed.textContent = speeds[speedIdx] + '×';
+  });
+  btn.addEventListener('click', function () {
+    if (audio.paused) audio.play().catch(function () {});
+    else audio.pause();
+  });
+  // Effective duration: some containers (MediaRecorder webm) report
+  // Infinity until they are seeked through. Fall back to what the
+  // record knows — a note's stored duration, or the app's standing
+  // speaking-pace estimate for a reply — so the sweep, the seek, and
+  // the sentence highlight still move honestly.
+  var fallbackMs = which === 'note' ? (n.durationMs || 0) : estimateMs(n.reply);
+  function durS() {
+    var d = audio.duration;
+    if (d && isFinite(d) && d > 0) return d;
+    return fallbackMs ? fallbackMs / 1000 : 0;
+  }
+  function paint() {
+    var dur = durS();
+    var cur = audio.currentTime || 0;
+    var frac = dur > 0 ? cur / dur : 0;
+    for (var i = 0; i < bars.length; i++) {
+      bars[i].classList.toggle('on', i / bars.length <= frac);
+    }
+    time.textContent = fmtDur(cur * 1000) +
+      (dur > 0 ? ' / ' + fmtDur(dur * 1000) : '');
+    btn.textContent = audio.paused ? '▶' : '❚❚';
+  }
+  audio.addEventListener('timeupdate', function () {
+    paint();
+    if (which === 'reply') updateSentenceHighlight(n, audio, durS());
+  });
+  audio.addEventListener('play', paint);
+  audio.addEventListener('pause', paint);
+  audio.addEventListener('loadedmetadata', paint);
+  audio.addEventListener('ended', function () {
+    paint();
+    clearSentenceHighlight(n.id);
+  });
+  wave.addEventListener('pointerdown', function (ev) {
+    var dur = durS();
+    if (!dur) return;
+    var rect = wave.getBoundingClientRect();
+    var f = (ev.clientX - rect.left) / rect.width;
+    audio.currentTime = Math.max(0, Math.min(dur - 0.05, f * dur));
+    paint();
+  });
+  computePeaks(blob, key).then(function (peaks) {
+    if (!peaks) return;
+    for (var i = 0; i < bars.length; i++) {
+      bars[i].style.height = Math.max(10, Math.round(peaks[i] * 100)) + '%';
+    }
+  });
+  paint();
+  return { audio: audio };
+}
 async function loadAndPlayClip(holder, n, which) {
   releaseLoadedClip();
   holder.innerHTML = '<span style="color:var(--muted)">Loading…</span>';
@@ -597,12 +903,10 @@ async function loadAndPlayClip(holder, n, which) {
     var blob = await res.blob();
     var url = URL.createObjectURL(blob);
     var audio = new Audio(url);
-    holder.innerHTML = '';
-    audio.controls = true;
-    holder.appendChild(audio);
+    buildPlayer(holder, n, which, blob, url, audio, {});
     loadedClip = { noteId: n.id, which: which, url: url, audio: audio };
-    audio.play().catch(function () {});
     if (which === 'reply') trackRecordedPlayback(n, audio, 0);
+    audio.play().catch(function () {});
   } catch (e) {
     holder.innerHTML = '<span class="expired">Could not load the audio (' + esc(e.message) + ')</span>';
   }
@@ -630,10 +934,75 @@ function renderThread() {
       if (imgUrls[id]) { URL.revokeObjectURL(imgUrls[id]); delete imgUrls[id]; }
     }
   });
-  // keep chronological order
+  // keep chronological order — with S-1's day dividers interleaved:
+  // a divider rides in front of the first note of each day.
   var ordered = notes.map(function (n) { var e = noteEls.get(n.id); return e ? e.root : null; }).filter(Boolean);
-  ordered.forEach(function (el) { thread.appendChild(el); });
+  var usedDays = new Set();
+  var prevDay = null;
+  ordered.forEach(function (el, i) {
+    var k = dayKeyOf(notes[i].createdAt);
+    if (k !== prevDay) {
+      prevDay = k;
+      usedDays.add(k);
+      var div = dayDividers.get(k);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'statusnote daydiv';
+        dayDividers.set(k, div);
+      }
+      div.textContent = dayLabelOf(notes[i].createdAt);
+      thread.appendChild(div);
+    }
+    thread.appendChild(el);
+  });
+  dayDividers.forEach(function (div, k) {
+    if (!usedDays.has(k)) { div.remove(); dayDividers.delete(k); }
+  });
   if (stickBottom) thread.scrollTop = thread.scrollHeight;
+  updateEmptyState();
+  updateUnheardPill();
+}
+// S-6: an empty thread introduces itself in one breath — what this
+// place is and what to do — instead of a blank screen and an errand.
+function updateEmptyState() {
+  var el = $('emptyState');
+  if (el) el.hidden = notes.length !== 0;
+}
+// B-3: "take me to what I haven't heard" — a small pill when unheard
+// replies exist and the first of them is off-screen; one tap goes to
+// it and plays it. Then it is quiet again.
+function unheardReplies() {
+  return notes.filter(function (n) {
+    return n.kind !== 'image' && n.status === 'replied' && n.reply && !heard[n.id];
+  });
+}
+function updateUnheardPill() {
+  var pill = $('unheardPill');
+  if (!pill) return;
+  var un = unheardReplies();
+  if (!un.length) { pill.hidden = true; return; }
+  var show = true;
+  try {
+    var first = noteEls.get(un[0].id);
+    if (first && first.root.getBoundingClientRect) {
+      var tr = $('thread').getBoundingClientRect();
+      var r = first.root.getBoundingClientRect();
+      if (r.bottom > tr.top + 8 && r.top < tr.bottom - 8) show = false;
+    }
+  } catch (e) { /* geometry unavailable — showing the pill is the safe side */ }
+  pill.textContent = '↓ ' + un.length + ' unheard';
+  pill.hidden = !show;
+}
+function jumpToUnheard() {
+  var un = unheardReplies();
+  if (!un.length) return;
+  var n = un[0];
+  var entry = noteEls.get(n.id);
+  if (entry && entry.root.scrollIntoView) {
+    entry.root.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  speakReply(n);
+  setTimeout(updateUnheardPill, 700);
 }
 
 // ---------------------------------------------------------------- speech
@@ -668,6 +1037,10 @@ function completePlayback(noteId) {
   if (p && p.noteId === noteId) localStorage.removeItem(LS_PROGRESS);
   $('resumeSlot').innerHTML = '';
   renderDiag();
+  updateUnheardPill();
+  // Build 7: a heard change moves the badge and the server sync.
+  setBadge(unheardReplies().length);
+  syncHeard();
 }
 function pickDeviceVoice() {
   var voices = (window.speechSynthesis ? speechSynthesis.getVoices() : []) || [];
@@ -731,10 +1104,8 @@ async function speakReply(note) {
       var entry = noteEls.get(note.id);
       if (entry) holder = entry.root.querySelector('[data-clip="reply"]');
       if (holder) {
-        holder.innerHTML = '';
         var audio = new Audio(url);
-        audio.controls = true;
-        holder.appendChild(audio);
+        buildPlayer(holder, note, 'reply', blob, url, audio, {});
         loadedClip = { noteId: note.id, which: 'reply', url: url, audio: audio };
         trackRecordedPlayback(note, audio, 0);
         var played = await audio.play().then(function () { return true; }).catch(function () { return false; });
@@ -789,7 +1160,7 @@ function maybeResumePlayback() {
         loadedClip = { noteId: note.id, which: 'reply', url: url, audio: audio };
         var entry = noteEls.get(note.id);
         var holder = entry ? entry.root.querySelector('[data-clip="reply"]') : null;
-        if (holder) { holder.innerHTML = ''; audio.controls = true; holder.appendChild(audio); }
+        if (holder) buildPlayer(holder, note, 'reply', blob, url, audio, {});
         return;
       } catch (e) { /* fall through to the banner */ }
     } else {
@@ -810,6 +1181,236 @@ function maybeResumePlayback() {
     slot.appendChild(div);
   };
   attempt();
+}
+
+// ---------------------------------------------------------------- push (Build 7)
+// Web Push + the icon badge (Engineer push design §1/§2). The badge
+// is the unheard-reply count — the same set unheardReplies() counts,
+// so the icon, the pill, and the dots can never disagree. Heard truth
+// lives here on the device; the client sets the badge from its own
+// count on every contact, and syncs its heard set to the backend
+// (union-merge, and the stored set is adopted back — a fresh copy
+// inherits the thread's heard history, Skeptic C2).
+var LS_PUSH = 'vn.push';
+var LS_SENT = 'vn.sentCount';
+var LS_ASKED = 'vn.pushAsked';
+var pushState = loadJson(LS_PUSH, {});
+var sentCount = parseInt(localStorage.getItem(LS_SENT) || '0', 10) || 0;
+var lastHeardSync = '';
+function pushInstalled() {
+  return (window.matchMedia &&
+    window.matchMedia('(display-mode: standalone)').matches) ||
+    navigator.standalone === true;
+}
+function pushSupported() {
+  return pushInstalled() && 'PushManager' in window &&
+    'Notification' in window && 'serviceWorker' in navigator;
+}
+function setBadge(n) {
+  try {
+    if (!('setAppBadge' in navigator)) return;
+    if (n > 0) navigator.setAppBadge(n).catch(function () {});
+    else navigator.clearAppBadge().catch(function () {});
+  } catch (e) { /* the badge is a surface, never a blocker */ }
+}
+function heardIdsList() {
+  return Object.keys(heard).map(Number).filter(function (x) { return !isNaN(x); });
+}
+function adoptHeard(ids) {
+  if (!Array.isArray(ids)) return;
+  var changed = false;
+  ids.forEach(function (id) {
+    if (!heard[id]) { heard[id] = true; changed = true; }
+  });
+  if (changed) {
+    saveJson(LS_HEARD, heard);
+    renderThread();
+  }
+}
+async function syncHeard(force) {
+  if (!pushState.subscriptionId || !settings.baseUrl) return;
+  var ids = heardIdsList();
+  var key = ids.slice().sort(function (a, b) { return a - b; }).join(',');
+  if (!force && key === lastHeardSync) return;
+  lastHeardSync = key;
+  try {
+    var res = await fetch(apiUrl('/api/push/heard'), {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ subscriptionId: pushState.subscriptionId, heardIds: ids })
+    });
+    if (!res.ok) return;
+    var data = await res.json();
+    adoptHeard(data.heardIds);
+    if (typeof data.badge === 'number') setBadge(data.badge);
+  } catch (e) { lastHeardSync = ''; }
+}
+function urlB64ToUint8Array(b64) {
+  var pad = '='.repeat((4 - (b64.length % 4)) % 4);
+  var raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  var out = new Uint8Array(raw.length);
+  for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+async function pushRegistration() {
+  return navigator.serviceWorker.ready;
+}
+async function subscribeAndSync() {
+  var reg = await pushRegistration();
+  var keyRes = await fetch(apiUrl('/api/push/vapid-key'), { headers: apiHeaders() });
+  var keyData = await keyRes.json();
+  if (!keyData.publicKey) throw new Error('no push key served');
+  var sub = await reg.pushManager.getSubscription();
+  if (sub) {
+    var current = sub.options && sub.options.applicationServerKey;
+    var served = urlB64ToUint8Array(keyData.publicKey);
+    var match = current && current.byteLength === served.byteLength &&
+      new Uint8Array(current).every(function (v, i) { return v === served[i]; });
+    if (!match) { await sub.unsubscribe(); sub = null; }
+  }
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlB64ToUint8Array(keyData.publicKey)
+    });
+  }
+  var res = await fetch(apiUrl('/api/push/subscriptions'), {
+    method: 'POST',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ subscription: sub.toJSON(), heardIds: heardIdsList() })
+  });
+  if (!res.ok) throw new Error('subscribe failed: backend ' + res.status);
+  var data = await res.json();
+  pushState = { subscriptionId: data.subscriptionId, endpoint: sub.endpoint };
+  saveJson(LS_PUSH, pushState);
+  lastHeardSync = '';
+  adoptHeard(data.heardIds);
+  if (typeof data.badge === 'number') setBadge(data.badge);
+  syncHeard(true);
+}
+async function ensurePushSubscription() {
+  if (!pushSupported() || !settings.baseUrl) { renderPushRow(); return; }
+  if (Notification.permission !== 'granted') { renderPushRow(); return; }
+  try { await subscribeAndSync(); } catch (e) { /* next load retries */ }
+  renderPushRow();
+}
+async function enablePush() {
+  // The permission request must ride the tap itself — nothing awaits
+  // before it (§1.7).
+  if (!pushSupported()) return;
+  var perm;
+  try { perm = await Notification.requestPermission(); }
+  catch (e) { perm = Notification.permission; }
+  localStorage.setItem(LS_ASKED, '1');
+  hidePushAsk();
+  if (perm !== 'granted') { renderPushRow(); return; }
+  try { await subscribeAndSync(); } catch (e) {}
+  renderPushRow();
+}
+async function disablePush() {
+  try {
+    var reg = await pushRegistration();
+    var sub = await reg.pushManager.getSubscription();
+    var endpoint = (sub && sub.endpoint) || pushState.endpoint;
+    if (sub) await sub.unsubscribe();
+    if (endpoint && settings.baseUrl) {
+      await fetch(apiUrl('/api/push/unsubscribe'), {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ endpoint: endpoint })
+      });
+    }
+  } catch (e) { /* the row re-renders from live state either way */ }
+  pushState = {};
+  saveJson(LS_PUSH, pushState);
+  setBadge(0);
+  renderPushRow();
+}
+function renderPushRow() {
+  var stateEl = $('pushState'), btn = $('pushToggle');
+  if (!stateEl || !btn) return;
+  if (!pushInstalled()) {
+    stateEl.textContent = 'Not available in this copy — add Buzz to your ' +
+      'Home Screen (Share → Add to Home Screen), then open it from there.';
+    btn.hidden = true;
+    return;
+  }
+  if (!('PushManager' in window) || !('Notification' in window)) {
+    stateEl.textContent = 'Not available in this copy.';
+    btn.hidden = true;
+    return;
+  }
+  btn.hidden = false;
+  if (Notification.permission === 'denied') {
+    stateEl.textContent = 'Blocked — turn alerts on in iOS Settings → ' +
+      'Notifications → Buzz. The app will never ask again on its own.';
+    btn.hidden = true;
+    return;
+  }
+  if (Notification.permission === 'granted' && pushState.subscriptionId) {
+    stateEl.textContent = 'On — your phone buzzes when a reply lands, ' +
+      'and the icon counts what you haven\'t heard.';
+    btn.textContent = 'Turn off';
+    btn.onclick = disablePush;
+    return;
+  }
+  stateEl.textContent = 'Off — no buzz when a reply lands.';
+  btn.textContent = 'Turn on';
+  btn.onclick = enablePush;
+}
+// The one contextual prompt (§1.7): shown once, after the second
+// note sent from the installed copy — the moment the wait for a
+// reply is a felt thing. The counter (Skeptic C4) starts at 0 when
+// this code first runs, on every install including John's existing
+// one, so it can never fire on upgrade day. Dismissal is forever;
+// the Settings row remains the standing door.
+function maybeShowPushAsk() {
+  var slot = $('pushAskSlot');
+  if (!slot) return;
+  if (!pushSupported() || localStorage.getItem(LS_ASKED) ||
+      sentCount < 2 || Notification.permission !== 'default') {
+    slot.innerHTML = '';
+    return;
+  }
+  if (slot.firstChild) return;
+  var div = document.createElement('div');
+  div.className = 'offer';
+  div.innerHTML = '<span class="grow">Want a buzz when my reply lands? ' +
+    'Your phone can buzz and the icon will count what you haven\'t heard.</span>';
+  var yes = document.createElement('button');
+  yes.className = 'pill primary'; yes.textContent = 'Turn on reply alerts';
+  yes.addEventListener('click', enablePush);
+  var no = document.createElement('button');
+  no.className = 'pill'; no.textContent = 'Not now';
+  no.addEventListener('click', function () {
+    localStorage.setItem(LS_ASKED, '1');
+    hidePushAsk();
+  });
+  div.appendChild(yes); div.appendChild(no);
+  slot.appendChild(div);
+}
+function hidePushAsk() {
+  var slot = $('pushAskSlot');
+  if (slot) slot.innerHTML = '';
+}
+// Rider R-1 (record limb only, Skeptic C9): a screen wake lock while
+// recording, so a long take never fights the sleep timer. Acquired
+// from the mic tap's gesture, released at stop, re-acquired if the
+// page returns mid-take.
+var wakeLock = null;
+async function acquireWakeLock() {
+  try {
+    if ('wakeLock' in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', function () { wakeLock = null; });
+    }
+  } catch (e) { /* a nicety — recording never depends on it */ }
+}
+function releaseWakeLock() {
+  if (wakeLock) {
+    try { wakeLock.release(); } catch (e) {}
+    wakeLock = null;
+  }
 }
 
 // ---------------------------------------------------------------- chrome: conn, diag, settings
@@ -833,8 +1434,15 @@ function renderDiag() {
   }
   var mic = streamLive() ? 'live' : 'none';
   var be = !settings.baseUrl ? 'not set' : (backendOk === null ? '…' : backendOk ? 'ok' : 'unreachable');
-  $('diag').textContent = 'page load #' + bootCount + ' · backend: ' + be +
+  var text = 'page load #' + bootCount + ' · backend: ' + be +
     ' · mic: ' + mic + ' · voice: ' + voice;
+  // S-4: the machinery line lives in Settings now. On the main
+  // surface it appears only when something is actually wrong — the
+  // backend unreachable, or a reply cut and waiting to resume.
+  var full = $('diagSettings');
+  if (full) full.textContent = text;
+  var alert = backendOk === false || !!(p && !heard[p.noteId]);
+  $('diag').textContent = alert ? text : '';
 }
 $('settingsBtn').addEventListener('click', function () {
   $('baseUrlInput').value = settings.baseUrl;
@@ -882,13 +1490,33 @@ $('imgOverlay').addEventListener('click', function (ev) {
   // someone else's server. (Engineer finding F-1, Dec 26, 2026.)
   renderConn();
   renderDiag();
+  updateEmptyState();
+  renderPushRow();
+  ensurePushSubscription();
+  maybeShowPushAsk();
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', function (ev) {
+      if (ev.data && ev.data.type === 'push-resubscribe') {
+        ensurePushSubscription();
+      }
+    });
+  }
   showRecoveredIfAny();
   fetchNotes();
   setInterval(function () {
     if (!document.hidden) fetchNotes();
   }, 5000);
+  setInterval(tickSteps, 1000);
+  var threadEl = $('thread');
+  if (threadEl) threadEl.addEventListener('scroll', updateUnheardPill);
+  var pill = $('unheardPill');
+  if (pill) pill.addEventListener('click', jumpToUnheard);
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden) fetchNotes();
+    if (!document.hidden) {
+      fetchNotes();
+      // R-1: a take still in progress re-acquires its wake lock.
+      if (recorder && recorder.state === 'recording') acquireWakeLock();
+    }
   });
   if ('serviceWorker' in navigator &&
       (location.protocol === 'https:' || location.hostname === '127.0.0.1' || location.hostname === 'localhost')) {
