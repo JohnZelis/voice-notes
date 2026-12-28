@@ -1,6 +1,6 @@
 /* Buzz shell cache: the app shell loads instantly and offline;
  * the thread's data always comes from the backend, never from here. */
-var CACHE = 'voice-notes-shell-v7';
+var CACHE = 'voice-notes-shell-v8';
 var SHELL = ['./', 'index.html', 'styles.css', 'app.js',
   'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-192.png',
   'icon-512.png', 'icon-maskable-512.png',
