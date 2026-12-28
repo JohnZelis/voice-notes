@@ -45,11 +45,25 @@
     Tap the mic and talk — I'll answer here, in my voice.
   </div>
 
+  <div id="threadFade"></div>
   <main id="thread" aria-live="polite"></main>
 
-  <button id="unheardPill" type="button" hidden></button>
+  <div id="unheardPill" hidden>
+    <button class="pill-main" type="button"></button>
+    <button class="pill-x" type="button" aria-label="Mark all unheard replies as heard">&#10005;</button>
+  </div>
 
   <footer id="composer">
+    <div id="liveBar" hidden>
+      <span class="lb-dot"></span>
+      <span class="lb-text">Live</span>
+      <button class="lb-stop" type="button" aria-label="End live session">&#9632;</button>
+    </div>
+    <div id="recoveryBar" hidden>
+      <span class="rb-dot"></span>
+      <span class="rb-text"></span>
+      <button class="rb-x" type="button" aria-label="Dismiss recovery notice">&#10005;</button>
+    </div>
     <div id="reviewRow" hidden>
       <button id="previewBtn" class="pill" type="button">&#9654; Hear it</button>
       <span id="reviewDur" class="dur"></span>
@@ -59,11 +73,39 @@
     </div>
     <div id="recordRow">
       <button id="micBtn" type="button" aria-label="Record a voice note">&#127908;</button>
-      <div id="recStatus">Tap the mic, talk, tap again to stop</div>
+      <div class="col"><div id="recStatus">Tap the mic, talk, tap again to stop</div></div>
+      <button id="liveBtn" type="button"><span class="livedot"></span>Talk live</button>
     </div>
     <div id="levelMeter" aria-hidden="true"></div>
     <div id="diag" class="diag"></div>
   </footer>
+
+  <section id="livePanel" hidden>
+    <div class="live-head">
+      <button id="liveBackBtn" class="ghost" type="button">&#8249; Thread</button>
+      <div class="live-title">Live</div>
+      <div id="liveClock" class="live-clock">0:00</div>
+    </div>
+    <div id="liveBand" class="live-band ready"><span class="band-dot"></span><span id="liveBandText">Ready — tap Talk when you are</span></div>
+    <div id="liveMeter" aria-hidden="true"></div>
+    <div id="liveCaptionsWrap">
+      <div id="liveCapLabel" class="cap-label">ROUGH CAPTIONS — THE SAVED NOTE GETS THE REAL TRANSCRIPT</div>
+      <div id="liveCapNotice" class="cap-notice" hidden>The caption helper didn't start, so there are no rough captions this time. Everything else is live as usual — and the saved note still gets the real transcript.</div>
+      <div id="liveCaptions"></div>
+    </div>
+    <div id="liveDeadBlock" hidden>
+      <div class="dead-head">This live session ended early</div>
+      <p class="dead-body">Nothing is recording now.</p>
+      <p class="dead-body">The part of the session that reached the server will be saved as a note in the thread — marked for anything that's missing. Anything after the last part that got through didn't make it.</p>
+    </div>
+    <div class="live-deck" id="liveDeck">
+      <button id="endBtn" type="button">Cancel</button>
+      <button id="talkBtn" type="button">&#9679; Talk</button>
+    </div>
+    <div class="live-deck" id="deadDeck" hidden>
+      <button id="deadBack" type="button">Back to thread</button>
+    </div>
+  </section>
 
   <div id="imgOverlay" hidden>
     <img alt="Picture from Claude">
