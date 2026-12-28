@@ -50,6 +50,14 @@ function fmtWhen(iso) {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' · ' +
     d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
+function fmtElapsed(ms) {
+  // Round-trip time for the reply bubble's "answered in …" line:
+  // seconds under a minute ("31s"), minutes+seconds above ("5m 23s").
+  if (ms == null || isNaN(ms) || ms < 0) return '';
+  var s = Math.round(ms / 1000);
+  if (s < 60) return s + 's';
+  return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+}
 
 // ---------------------------------------------------------------- api
 function apiUrl(path) { return settings.baseUrl.replace(/\/+$/, '') + path; }
@@ -70,6 +78,7 @@ async function fetchNotes() {
     backendOk = true;
     notes = data.notes || [];
     renderThread();
+    clearWaitingBannerIfDone();
     checkAutoSpeak();
     maybeResumePlayback();
   } catch (e) {
@@ -77,6 +86,23 @@ async function fetchNotes() {
   }
   renderConn();
   renderDiag();
+}
+
+function clearWaitingBannerIfDone() {
+  // The composer banner (#recStatus) is written only by the recorder
+  // and send handlers; nothing in the poll cycle ever cleared it, so a
+  // "Waiting for Muse…" line outlived the reply it was waiting for.
+  // Once no listed note is waiting or working, restore the idle text.
+  // Only a waiting text is replaced — recording, review, and error
+  // states write different text and are left alone.
+  var pending = notes.some(function (n) {
+    return n.status === 'waiting' || n.status === 'working';
+  });
+  if (pending) return;
+  var el = $('recStatus');
+  if (el && /Waiting for Muse/.test(el.textContent)) {
+    setRecStatus('Tap the mic, talk, tap again to stop', false);
+  }
 }
 
 // ---------------------------------------------------------------- drafts
@@ -163,7 +189,25 @@ function playBlip(freqFrom, freqTo, peak, durMs) {
     osc.start(t0); osc.stop(t0 + durMs / 1000 + 0.02);
   } catch (e) { /* ignore — see unlockAudio */ }
 }
-function playRecStartBlip() { playBlip(1180, 660, 0.12, 90); }
+function playStartNote(startOffset, freq, peak, durMs) {
+  var t0 = audioCtx.currentTime + startOffset;
+  var osc = audioCtx.createOscillator();
+  var gain = audioCtx.createGain();
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(freq, t0);
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.exponentialRampToValueAtTime(peak, t0 + 0.010);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + durMs / 1000);
+  osc.connect(gain); gain.connect(audioCtx.destination);
+  osc.start(t0); osc.stop(t0 + durMs / 1000 + 0.02);
+}
+function playRecStartBlip() {
+  if (!audioCtx) return;
+  try {
+    playStartNote(0,    392.00, 0.055, 110);  // G4
+    playStartNote(0.07, 587.33, 0.065, 130);  // D5, a fifth up, 70 ms later
+  } catch (e) { /* ignore — see unlockAudio */ }
+}
 function playRecStopBlip() { playBlip(520, 340, 0.06, 80); }
 
 // ---------------------------------------------------------------- recorder
@@ -368,7 +412,7 @@ function chipHtml(triage) {
 }
 function noteSignature(n) {
   return JSON.stringify([n.status, n.transcript, n.reply, n.hasNoteAudio,
-    n.hasReplyAudio, n.audioExpired, n.statusText,
+    n.hasReplyAudio, n.audioExpired, n.statusText, n.repliedAt,
     n.triage ? [n.triage.class, n.triage.state] : null]);
 }
 function clipButtonHtml(kind, durMs) {
@@ -425,7 +469,12 @@ function buildNoteEl(n) {
       rInner += '<div class="clip" data-clip="device" style="margin-top:8px">' +
         '<button class="clipbtn" type="button">▶ Hear it · instant voice</button></div>';
     }
-    rInner += '<div class="when">' + esc(fmtWhen(n.repliedAt || n.createdAt)) + '</div>';
+    var whenText = fmtWhen(n.repliedAt || n.createdAt);
+    if (n.repliedAt && n.createdAt) {
+      var elapsed = fmtElapsed(new Date(n.repliedAt) - new Date(n.createdAt));
+      if (elapsed) whenText += ' · answered in ' + elapsed;
+    }
+    rInner += '<div class="when">' + esc(whenText) + '</div>';
     rb.innerHTML = rInner;
     theirs.appendChild(rb);
     root.appendChild(theirs);

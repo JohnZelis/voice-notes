@@ -1,6 +1,6 @@
 /* Voice Notes shell cache: the app shell loads instantly and offline;
  * the thread's data always comes from the backend, never from here. */
-var CACHE = 'voice-notes-shell-v2';
+var CACHE = 'voice-notes-shell-v3';
 var SHELL = ['./', 'index.html', 'styles.css', 'app.js',
   'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 
