@@ -411,8 +411,14 @@ function chipHtml(triage) {
   return '<div class="' + cls + '">' + esc(text) + '</div>';
 }
 function noteSignature(n) {
+  // Build 5: the image fields ride the signature — hasReplyImage and
+  // the dimensions per the design §3, and replyImageAt per Skeptic
+  // C6: a REPLACED image with the same presence and dimensions must
+  // still re-render, and only the landing stamp changes then.
   return JSON.stringify([n.status, n.transcript, n.reply, n.hasNoteAudio,
     n.hasReplyAudio, n.audioExpired, n.statusText, n.repliedAt,
+    n.kind, n.hasReplyImage, n.replyImageWidth, n.replyImageHeight,
+    n.replyImageAt,
     n.triage ? [n.triage.class, n.triage.state] : null]);
 }
 function clipButtonHtml(kind, durMs) {
@@ -420,11 +426,78 @@ function clipButtonHtml(kind, durMs) {
   return '<button class="clipbtn" type="button">' + label +
     (durMs ? ' · ' + esc(fmtDur(durMs)) : '') + '</button>';
 }
+// ------------------------------------------------------- pictures (Build 5)
+// A reply may carry one picture inline (the Engineer's images design,
+// Art Desk §3): image first in the bubble, then the reply text, the
+// play button unmoved, the when line last. A standalone picture item
+// (kind 'image') is the same bubble holding only the picture, an
+// optional caption, and a plain timestamp. The picture loads through
+// the token'd fetch → blob URL pattern the clips use — the token
+// never appears in an <img src>.
+var imgUrls = {};   // noteId -> blob URL, revoked when the element goes
+
+function imageBlockHtml(n) {
+  var ratio = (n.replyImageWidth && n.replyImageHeight)
+    ? (n.replyImageWidth + ' / ' + n.replyImageHeight) : '4 / 3';
+  return '<div class="replyimg" data-img="' + n.id + '">' +
+    '<div class="imgph" style="aspect-ratio: ' + ratio + '">' +
+    'Loading picture…</div></div>';
+}
+async function loadNoteImage(holder, n) {
+  try {
+    var res = await fetch(apiUrl('/api/notes/' + n.id + '/image'),
+      { headers: apiHeaders() });
+    if (!res.ok) throw new Error('backend ' + res.status);
+    var blob = await res.blob();
+    var url = URL.createObjectURL(blob);
+    if (imgUrls[n.id]) URL.revokeObjectURL(imgUrls[n.id]);
+    imgUrls[n.id] = url;
+    var img = document.createElement('img');
+    img.src = url;
+    img.alt = 'Picture from Claude';
+    img.addEventListener('click', function () { openImageOverlay(url); });
+    holder.innerHTML = '';
+    holder.appendChild(img);
+  } catch (e) {
+    // §3.7: the audio pattern — one quiet italic line in place of the
+    // picture; the rest of the bubble renders normally.
+    holder.innerHTML = '<div class="expired">Could not load the picture</div>';
+  }
+}
+function openImageOverlay(url) {
+  var ov = $('imgOverlay');
+  if (!ov) return;
+  ov.querySelector('img').src = url;
+  ov.hidden = false;
+}
+function closeImageOverlay() {
+  var ov = $('imgOverlay');
+  if (ov) ov.hidden = true;
+}
+
 function buildNoteEl(n) {
   var root = document.createElement('div');
   if (n.kind === 'status') {
     root.className = 'statusnote';
     root.textContent = n.statusText || '';
+    return root;
+  }
+  if (n.kind === 'image') {
+    // Build 5 §1.3/§3.5: a picture sent as its own item — the reply
+    // bubble's shell, no "answered in …" line (it answers no note).
+    var item = document.createElement('div');
+    item.className = 'note theirs';
+    var ib = document.createElement('div');
+    ib.className = 'bubble';
+    var iInner = '';
+    if (n.hasReplyImage) iInner += imageBlockHtml(n);
+    if (n.reply) iInner += '<div>' + esc(n.reply) + '</div>';
+    iInner += '<div class="when">' + esc(fmtWhen(n.createdAt)) + '</div>';
+    ib.innerHTML = iInner;
+    item.appendChild(ib);
+    root.appendChild(item);
+    var iHolder = root.querySelector('[data-img]');
+    if (iHolder) loadNoteImage(iHolder, n);
     return root;
   }
   var mine = document.createElement('div');
@@ -460,7 +533,11 @@ function buildNoteEl(n) {
     theirs.className = 'note theirs';
     var rb = document.createElement('div');
     rb.className = 'bubble';
-    var rInner = '<div>' + esc(n.reply) + '</div>';
+    // Build 5, Art Desk §3.1 fixed order: image, text, play button,
+    // when line. The image block leads when the reply carries one.
+    var rInner = '';
+    if (n.hasReplyImage) rInner += imageBlockHtml(n);
+    rInner += '<div>' + esc(n.reply) + '</div>';
     if (n.audioExpired) {
       rInner += '<div class="expired" style="margin-top:6px">Reply audio expired — kept for 30 days</div>';
     } else if (n.hasReplyAudio) {
@@ -478,6 +555,8 @@ function buildNoteEl(n) {
     rb.innerHTML = rInner;
     theirs.appendChild(rb);
     root.appendChild(theirs);
+    var rHolder = root.querySelector('[data-img]');
+    if (rHolder) loadNoteImage(rHolder, n);
   }
   wireClipButtons(root, n);
   return root;
@@ -545,7 +624,11 @@ function renderThread() {
   });
   // drop elements for notes no longer listed
   noteEls.forEach(function (entry, id) {
-    if (!seen.has(id)) { entry.root.remove(); noteEls.delete(id); }
+    if (!seen.has(id)) {
+      entry.root.remove();
+      noteEls.delete(id);
+      if (imgUrls[id]) { URL.revokeObjectURL(imgUrls[id]); delete imgUrls[id]; }
+    }
   });
   // keep chronological order
   var ordered = notes.map(function (n) { var e = noteEls.get(n.id); return e ? e.root : null; }).filter(Boolean);
@@ -784,6 +867,11 @@ $('testBtn').addEventListener('click', async function () {
   } catch (e) {
     out.textContent = 'unreachable: ' + e.message; out.className = 'bad';
   }
+});
+
+$('imgClose').addEventListener('click', closeImageOverlay);
+$('imgOverlay').addEventListener('click', function (ev) {
+  if (ev.target === $('imgOverlay')) closeImageOverlay();
 });
 
 // ---------------------------------------------------------------- boot

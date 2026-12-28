@@ -7,12 +7,23 @@ pipeline (watcher / woken agent). It is a one-user tool: no accounts, no
 database server. Records live in a SQLite file; audio lives as files.
 
 Record shape is the Voice Notes Space's, field for field:
-  id, kind ('note' | 'status'), status ('waiting' | 'working' | 'replied'),
-  createdAt, repliedAt, durationMs, mimeType, transcript, reply,
-  statusText, triage {class, statement, excerpt, state, flaggedAt} | null
+  id, kind ('note' | 'status' | 'live'), status ('waiting' | 'working' |
+  'replied'), createdAt, repliedAt, durationMs, mimeType, transcript,
+  reply, statusText, triage {class, statement, excerpt, state,
+  flaggedAt} | null
+  Live sessions (Build 4, Dec 27, 2026) add two fields: partial (a
+  live session whose record is incomplete, marked on its face) and
+  liveProvenance (the session's assembly record: received sequence
+  set, gaps, duplicates discarded, reorderings corrected).
+  Pictures (Build 5, Dec 27, 2026) add: replyImageMime, replyImageAt,
+  replyImageWidth, replyImageHeight, hasReplyImage — a reply may carry
+  one picture inline, and a kind 'image' note is a picture sent as
+  its own thread item (born 'replied', its caption in the reply field).
 
 Retention: transcripts and reply text are kept forever; audio (the note
 clip and the reply recording) is kept 30 days, then reads as expired.
+Pictures are kept forever (John's ruling, Dec 27, 2026 — the same
+standing as the words; there is no image expiry and no image sweep).
 
 Run:  python3 app.py            (env: VN_HOST, VN_PORT, VN_DATA_DIR, VN_TOKEN)
 Auth: VN_TOKEN is REQUIRED — with no token set the server refuses to
@@ -40,7 +51,21 @@ RETENTION_DAYS = int(os.environ.get("VN_AUDIO_RETENTION_DAYS", "30"))
 MAX_UPLOAD = 25 * 1024 * 1024
 
 AUDIO_DIR = os.path.join(DATA_DIR, "audio")
+IMAGES_DIR = os.path.join(DATA_DIR, "images")
 DB_PATH = os.path.join(DATA_DIR, "notes.db")
+
+# Build 5 (Engineer images design §1.1): the picture door. JPEG/PNG/
+# WebP only — SVG is script-bearing and refused, GIF is animation and
+# refused. The backend is dependency-free and does not transcode, so
+# both bounds are enforced at the door: decoded size ≤ 8 MB, longest
+# side ≤ 2048 px (dimensions read from the bytes themselves).
+IMAGE_MIME_EXT = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+}
+IMAGE_MAX_BYTES = 8 * 1024 * 1024
+IMAGE_MAX_SIDE = 2048
 
 EXT_BY_MIME = {
     "audio/webm": "webm",
@@ -72,6 +97,7 @@ def db():
 
 def init_db():
     os.makedirs(AUDIO_DIR, exist_ok=True)
+    os.makedirs(IMAGES_DIR, exist_ok=True)
     with db() as conn:
         conn.execute(
             """
@@ -81,6 +107,7 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'waiting',
                 created_at TEXT NOT NULL,
                 replied_at TEXT,
+                reply_audio_at TEXT,
                 duration_ms INTEGER,
                 mime_type TEXT,
                 transcript TEXT,
@@ -89,7 +116,13 @@ def init_db():
                 transcript_superseded TEXT,
                 reply TEXT,
                 status_text TEXT,
-                triage_json TEXT
+                triage_json TEXT,
+                partial INTEGER NOT NULL DEFAULT 0,
+                live_provenance TEXT,
+                reply_image_mime TEXT,
+                reply_image_at TEXT,
+                reply_image_width INTEGER,
+                reply_image_height INTEGER
             )
             """
         )
@@ -102,6 +135,38 @@ def init_db():
                     "transcript_superseded"):
             if col not in cols:
                 conn.execute(f"ALTER TABLE notes ADD COLUMN {col} TEXT")
+        # Migration for stores created before Build 3 (Dec 27, 2026):
+        # reply_audio_at — the moment the reply audio actually landed
+        # (Engineer speed design R1 as reshaped by Skeptic C2(a): the
+        # honest clock). Additive only — old rows keep NULL, old code
+        # ignores the column entirely.
+        if "reply_audio_at" not in cols:
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN reply_audio_at TEXT")
+        # Migration for stores created before Build 4 (Dec 27, 2026):
+        # live-session fields — partial (the C6 face mark) and
+        # live_provenance (the assembly record). Additive only — old
+        # rows keep partial=0 / NULL provenance, old code ignores both.
+        if "partial" not in cols:
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN partial"
+                " INTEGER NOT NULL DEFAULT 0")
+        if "live_provenance" not in cols:
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN live_provenance TEXT")
+        # Migration for stores created before Build 5 (Dec 27, 2026):
+        # the reply-image fields (Engineer images design §1.1 + the
+        # Art Desk's dimension columns, §3.6). Additive only — old rows
+        # keep NULLs, old code ignores the columns entirely.
+        for col, decl in (
+            ("reply_image_mime", "TEXT"),
+            ("reply_image_at", "TEXT"),
+            ("reply_image_width", "INTEGER"),
+            ("reply_image_height", "INTEGER"),
+        ):
+            if col not in cols:
+                conn.execute(
+                    f"ALTER TABLE notes ADD COLUMN {col} {decl}")
 
 
 def note_audio_path(note_id, mime):
@@ -119,6 +184,132 @@ def find_file(prefix, note_id):
     return None
 
 
+def find_image_file(note_id):
+    if not os.path.isdir(IMAGES_DIR):
+        return None
+    for name in os.listdir(IMAGES_DIR):
+        if name.startswith(f"reply-image-{note_id}."):
+            return os.path.join(IMAGES_DIR, name)
+    return None
+
+
+def image_dimensions(data, mime):
+    """Pixel dimensions read from the image bytes themselves, for the
+    three accepted formats; None when the bytes do not parse as the
+    claimed format. Dependency-free by design (the backend never
+    transcodes; it only reads headers)."""
+    try:
+        if mime == "image/png":
+            if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+                return None
+            width = int.from_bytes(data[16:20], "big")
+            height = int.from_bytes(data[20:24], "big")
+            return (width, height) if width and height else None
+        if mime == "image/jpeg":
+            if len(data) < 4 or data[:2] != b"\xff\xd8":
+                return None
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    return None
+                marker = data[i + 1]
+                if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                    i += 2
+                    continue
+                seglen = int.from_bytes(data[i + 2:i + 4], "big")
+                if seglen < 2:
+                    return None
+                # SOF0–SOF15 carry the frame size, except DHT (C4),
+                # JPG (C8) and DAC (CC).
+                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                    height = int.from_bytes(data[i + 5:i + 7], "big")
+                    width = int.from_bytes(data[i + 7:i + 9], "big")
+                    return (width, height) if width and height else None
+                i += 2 + seglen
+            return None
+        if mime == "image/webp":
+            if len(data) < 30 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+                return None
+            chunk = data[12:16]
+            if chunk == b"VP8X":
+                width = int.from_bytes(data[24:27], "little") + 1
+                height = int.from_bytes(data[27:30], "little") + 1
+                return (width, height)
+            if chunk == b"VP8 ":
+                width = int.from_bytes(data[26:28], "little") & 0x3FFF
+                height = int.from_bytes(data[28:30], "little") & 0x3FFF
+                return (width, height) if width and height else None
+            if chunk == b"VP8L":
+                if data[20] != 0x2F:
+                    return None
+                b = data[21:25]
+                width = (b[0] | ((b[1] & 0x3F) << 8)) + 1
+                height = (((b[1] >> 6) | (b[2] << 2)
+                           | ((b[3] & 0x0F) << 10)) + 1)
+                return (width, height)
+            return None
+    except (IndexError, TypeError):
+        return None
+    return None
+
+
+def validate_image(data, mime):
+    """The §1.1 door, checked in one place for every image write.
+    Returns (ok, reason, width, height): ok False carries the refusal
+    reason; the caller decides whether a refusal is a 400 (the
+    standalone endpoints) or a degraded text-only landing (the
+    single-trip reply path, Skeptic C1)."""
+    if mime not in IMAGE_MIME_EXT:
+        return (False, f"mime type not accepted: {mime or '(none)'}",
+                None, None)
+    if not data:
+        return (False, "empty image", None, None)
+    if len(data) > IMAGE_MAX_BYTES:
+        return (False, f"image over the 8 MB cap ({len(data)} bytes)",
+                None, None)
+    dims = image_dimensions(data, mime)
+    if dims is None:
+        return (False, "image bytes do not parse as the claimed format",
+                None, None)
+    width, height = dims
+    if max(width, height) > IMAGE_MAX_SIDE:
+        return (False,
+                f"longest side {max(width, height)}px over the 2048px cap",
+                None, None)
+    return (True, None, width, height)
+
+
+def decode_image_payload(image_b64, mime_raw):
+    """Shared first step of every image write: normalize the claimed
+    MIME and decode the base64 strictly. Returns (data, mime, reason)
+    — data None carries the refusal reason."""
+    mime = (mime_raw or "").split(";")[0].strip().lower()
+    if not image_b64:
+        return (None, mime, "imageBase64 required")
+    try:
+        data = base64.b64decode(image_b64, validate=True)
+    except (ValueError, TypeError):
+        return (None, mime, "imageBase64 not decodable")
+    return (data, mime, None)
+
+
+def store_image_file(note_id, data, mime):
+    """Write the image bytes beside the record, replacing any earlier
+    image for the note (the §1.2 re-post precedent). Returns the
+    stored path."""
+    old = find_image_file(note_id)
+    if old:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    path = os.path.join(
+        IMAGES_DIR, f"reply-image-{note_id}.{IMAGE_MIME_EXT[mime]}")
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
 def is_expired(created_at):
     try:
         created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
@@ -130,6 +321,7 @@ def is_expired(created_at):
 def row_to_note(row):
     note_file = find_file("note", row["id"])
     reply_file = find_file("reply", row["id"])
+    image_file = find_image_file(row["id"])
     expired = is_expired(row["created_at"])
     return {
         "id": row["id"],
@@ -137,6 +329,7 @@ def row_to_note(row):
         "status": row["status"],
         "createdAt": row["created_at"],
         "repliedAt": row["replied_at"],
+        "replyAudioAt": row["reply_audio_at"],
         "durationMs": row["duration_ms"],
         "mimeType": row["mime_type"],
         "transcript": row["transcript"],
@@ -148,6 +341,18 @@ def row_to_note(row):
         ),
         "reply": row["reply"],
         "statusText": row["status_text"],
+        "partial": bool(row["partial"]),
+        "liveProvenance": (
+            json.loads(row["live_provenance"])
+            if row["live_provenance"] else None
+        ),
+        "replyImageMime": row["reply_image_mime"],
+        "replyImageAt": row["reply_image_at"],
+        "replyImageWidth": row["reply_image_width"],
+        "replyImageHeight": row["reply_image_height"],
+        # Pictures are kept forever (John's ruling, Dec 27, 2026):
+        # presence is the file's existence, never an expiry check.
+        "hasReplyImage": bool(image_file),
         "hasNoteAudio": bool(note_file) and not expired,
         "hasReplyAudio": bool(reply_file) and not expired,
         "audioExpired": expired,
@@ -250,6 +455,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_audio(parts[2], "note")
         if len(parts) == 4 and parts[:2] == ["api", "notes"] and parts[3] == "reply-audio":
             return self._get_audio(parts[2], "reply")
+        if len(parts) == 4 and parts[:2] == ["api", "notes"] and parts[3] == "image":
+            return self._get_image(parts[2])
         return self._error(404, "not found")
 
     def do_POST(self):
@@ -258,20 +465,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(401, "bad or missing token")
         if parts == ["api", "notes"]:
             return self._create_note()
+        if parts == ["api", "live-notes"]:
+            return self._create_live_note()
         if parts == ["api", "status-notes"]:
             return self._create_status_note()
+        if parts == ["api", "images"]:
+            return self._create_image_note()
         if parts == ["api", "import", "notes"]:
             return self._import_notes()
         if len(parts) == 4 and parts[:2] == ["api", "notes"]:
             action = parts[3]
             if action == "working":
                 return self._mark_working(parts[2])
+            if action == "live-close":
+                return self._live_close(parts[2])
             if action == "transcript":
                 return self._post_transcript(parts[2])
             if action == "reply":
                 return self._post_reply(parts[2])
             if action == "reply-audio":
                 return self._post_reply_audio(parts[2])
+            if action == "reply-image":
+                return self._post_reply_image(parts[2])
             if action == "flag":
                 return self._flag(parts[2])
             if action == "triage-state":
@@ -329,6 +544,92 @@ class Handler(BaseHTTPRequestHandler):
             }.get(path.rsplit(".", 1)[-1], "audio/mpeg")
         return self._send_bytes(200, data, mime)
 
+    def _get_image(self, note_id):
+        # Build 5 (§1.2): serve the stored picture with its stored
+        # MIME. Pictures are kept forever (John's ruling, Dec 27,
+        # 2026) — there is no expiry branch here, deliberately.
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        path = find_image_file(row["id"])
+        if not path:
+            return self._error(404, "no image stored")
+        with open(path, "rb") as f:
+            data = f.read()
+        return self._send_bytes(200, data, row["reply_image_mime"])
+
+    def _set_image_columns(self, note_id, mime, width, height, at):
+        with db() as conn:
+            conn.execute(
+                "UPDATE notes SET reply_image_mime = ?,"
+                " reply_image_at = ?, reply_image_width = ?,"
+                " reply_image_height = ? WHERE id = ?",
+                (mime, at, width, height, note_id),
+            )
+
+    def _post_reply_image(self, note_id):
+        # Build 5 (§1.2): the separate image path — the picture that
+        # is ready after the text was. Strict door (Skeptic C1): any
+        # invalid payload is a 400 and the record stays byte-
+        # unchanged. A re-post replaces the file and re-stamps
+        # reply_image_at (Skeptic C6: the stamp is what the thread's
+        # re-render keys on).
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        payload = self._read_json()
+        if payload is None:
+            return self._error(400, "JSON body required")
+        data, mime, reason = decode_image_payload(
+            payload.get("imageBase64"), payload.get("mimeType"))
+        if data is not None:
+            ok, reason, width, height = validate_image(data, mime)
+            if ok:
+                store_image_file(row["id"], data, mime)
+                self._set_image_columns(
+                    row["id"], mime, width, height, now_iso())
+                row = self._fetch_row(note_id)
+                return self._send_json(
+                    200, {"ok": True, "note": row_to_note(row)})
+        return self._error(400, reason or "image refused")
+
+    def _create_image_note(self):
+        # Build 5 (§1.3): a picture sent as its own thread item. The
+        # row is born 'replied' (the status-note precedent: an agent-
+        # originated item is complete at birth, never 'waiting', so
+        # the wake hook can never try to answer it), replied_at equal
+        # to created_at (Skeptic C4: the row carries the reply
+        # fields' shape, not just their status), and the caption —
+        # when present — in the existing reply field. Strict door:
+        # the payload is fully validated before any row exists, so a
+        # refusal leaves no trace.
+        payload = self._read_json()
+        if payload is None:
+            return self._error(400, "JSON body required")
+        data, mime, reason = decode_image_payload(
+            payload.get("imageBase64"), payload.get("mimeType"))
+        if data is not None:
+            ok, reason, width, height = validate_image(data, mime)
+        else:
+            ok = False
+        if not ok:
+            return self._error(400, reason or "image refused")
+        caption = payload.get("caption")
+        if caption is not None and not isinstance(caption, str):
+            return self._error(400, "caption must be a string")
+        created = now_iso()
+        with db() as conn:
+            cur = conn.execute(
+                "INSERT INTO notes (kind, status, created_at, replied_at,"
+                " reply) VALUES ('image', 'replied', ?, ?, ?)",
+                (created, created, caption),
+            )
+            note_id = cur.lastrowid
+        store_image_file(note_id, data, mime)
+        self._set_image_columns(note_id, mime, width, height, created)
+        row = self._fetch_row(note_id)
+        return self._send_json(201, {"ok": True, "note": row_to_note(row)})
+
     def _create_note(self):
         body = self._read_body()
         if body is None:
@@ -350,6 +651,80 @@ class Handler(BaseHTTPRequestHandler):
             f.write(body)
         row = self._fetch_row(note_id)
         return self._send_json(201, {"ok": True, "note": row_to_note(row)})
+
+    def _create_live_note(self):
+        # Build 4 (Engineer live design §3.1): a live session is a note
+        # from its first moment — kind 'live', created directly in
+        # 'working' so it never enters the waiting count and the hook
+        # can never answer it. The live service owns the session; the
+        # assembled audio and provenance land via live-close at close.
+        payload = self._read_json()
+        if payload is None:
+            return self._error(400, "JSON body required")
+        mime = payload.get("mimeType") or "audio/wav"
+        duration = payload.get("durationMs")
+        duration_ms = (
+            int(duration) if isinstance(duration, (int, float))
+            else None
+        )
+        with db() as conn:
+            cur = conn.execute(
+                "INSERT INTO notes (kind, status, created_at, duration_ms,"
+                " mime_type) VALUES ('live', 'working', ?, ?, ?)",
+                (now_iso(), duration_ms, mime),
+            )
+            note_id = cur.lastrowid
+        row = self._fetch_row(note_id)
+        return self._send_json(201, {"ok": True, "note": row_to_note(row)})
+
+    def _live_close(self, note_id):
+        # Build 4: the live service lands the assembled session on its
+        # note — audio, duration, the C6 partial mark, and the full
+        # assembly provenance. Fenced like the transcript endpoint: a
+        # session closes once; a second close returns 409 and changes
+        # nothing (the provenance of record is the first assembly's).
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        if row["kind"] != "live":
+            return self._error(400, "note is not a live session")
+        if row["live_provenance"] is not None:
+            return self._error(409, "live session already closed")
+        payload = self._read_json()
+        if payload is None or not payload.get("audioBase64"):
+            return self._error(400, "audioBase64 required")
+        try:
+            data = base64.b64decode(payload["audioBase64"])
+        except (ValueError, TypeError):
+            return self._error(400, "audioBase64 not decodable")
+        mime = payload.get("mimeType") or row["mime_type"] or "audio/wav"
+        duration = payload.get("durationMs")
+        duration_ms = (
+            int(duration) if isinstance(duration, (int, float))
+            else row["duration_ms"]
+        )
+        provenance = payload.get("liveProvenance")
+        if not isinstance(provenance, dict):
+            return self._error(400, "liveProvenance object required")
+        old = find_file("note", row["id"])
+        if old:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        with open(note_audio_path(row["id"], mime), "wb") as f:
+            f.write(data)
+        with db() as conn:
+            conn.execute(
+                "UPDATE notes SET mime_type = ?, duration_ms = ?,"
+                " partial = ?, live_provenance = ?, status_text = ?"
+                " WHERE id = ?",
+                (mime, duration_ms, 1 if payload.get("partial") else 0,
+                 json.dumps(provenance), payload.get("statusText"),
+                 row["id"]),
+            )
+        row = self._fetch_row(note_id)
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
 
     def _create_status_note(self):
         payload = self._read_json()
@@ -405,6 +780,13 @@ class Handler(BaseHTTPRequestHandler):
         row = self._fetch_row(note_id)
         if row is None:
             return self._error(404, "no such note")
+        # Build 3 fence (Skeptic C3 on R2): a note already replied can
+        # never be reply-posted a second time. When the worker's direct
+        # post has an ambiguous outcome and it falls back to the relay,
+        # this check is what makes a double answer impossible instead
+        # of merely unlikely — the second POST is refused, in the open.
+        if row["status"] == "replied":
+            return self._error(409, "note already replied")
         payload = self._read_json()
         if payload is None or "transcript" not in payload or "reply" not in payload:
             return self._error(400, "transcript and reply required")
@@ -453,11 +835,44 @@ class Handler(BaseHTTPRequestHandler):
                  payload["reply"], triage_json, row["id"]),
             )
         audio_b64 = payload.get("replyAudioBase64")
-        if audio_b64:
-            self._store_reply_audio(
-                row["id"], audio_b64, payload.get("replyAudioMimeType"))
+        if audio_b64 and self._store_reply_audio(
+                row["id"], audio_b64, payload.get("replyAudioMimeType")):
+            # Audio landed inside the reply POST itself: stamp it with
+            # the reply's own timestamp (Build 3, honest clock).
+            with db() as conn:
+                conn.execute(
+                    "UPDATE notes SET reply_audio_at = ? WHERE id = ?",
+                    (replied, row["id"]),
+                )
+        # Build 5 (§1.2 single-trip + Skeptic C1 GATE): a picture may
+        # ride inside this POST, landing with the reply — reply_image_at
+        # takes the reply's own timestamp. An invalid, oversize, or
+        # undecodable image NEVER takes the text down with it: the
+        # reply has already landed above; the image degrades to absent
+        # and the refusal reason rides the response as imageRefused,
+        # so the answering agent's report can name the failure. (The
+        # byte-unchanged 400 refusal applies to /reply-image and
+        # /api/images only.)
+        image_refused = None
+        if payload.get("replyImageBase64") is not None:
+            data, mime, reason = decode_image_payload(
+                payload.get("replyImageBase64"),
+                payload.get("replyImageMimeType"))
+            if data is not None:
+                ok, reason, width, height = validate_image(data, mime)
+                if ok:
+                    store_image_file(row["id"], data, mime)
+                    self._set_image_columns(
+                        row["id"], mime, width, height, replied)
+                else:
+                    image_refused = reason
+            else:
+                image_refused = reason
         row = self._fetch_row(note_id)
-        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+        resp = {"ok": True, "note": row_to_note(row)}
+        if image_refused:
+            resp["imageRefused"] = image_refused
+        return self._send_json(200, resp)
 
     def _store_reply_audio(self, note_id, audio_b64, mime):
         try:
@@ -484,6 +899,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self._store_reply_audio(
                 row["id"], payload["audioBase64"], payload.get("mimeType")):
             return self._error(400, "audioBase64 not decodable")
+        # Build 3 (R1, honest clock): stamp the moment the voice
+        # actually landed — segment D stops being unknown here.
+        with db() as conn:
+            conn.execute(
+                "UPDATE notes SET reply_audio_at = ? WHERE id = ?",
+                (now_iso(), row["id"]),
+            )
         row = self._fetch_row(note_id)
         return self._send_json(200, {"ok": True, "note": row_to_note(row)})
 

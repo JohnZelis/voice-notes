@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1c1a17">
+<title>Voice Notes — live uplink test</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #1c1a17; color: #f3efe8;
+    font: 16px/1.5 -apple-system, system-ui, sans-serif;
+    padding: calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));
+    max-width: 640px; margin: 0 auto;
+  }
+  h1 { font-size: 20px; margin: 4px 0 8px; }
+  p { color: #b3aa9a; }
+  label { display: block; color: #b3aa9a; font-size: 14px; margin: 14px 0 6px; }
+  input {
+    width: 100%; padding: 11px 12px; border-radius: 10px; font-size: 16px;
+    border: 1px solid #4a453c; background: #262320; color: #f3efe8;
+  }
+  button {
+    border-radius: 999px; border: 1px solid #4a453c; background: #2e2b27;
+    color: #f3efe8; padding: 12px 22px; font-size: 16px; cursor: pointer;
+  }
+  button.primary { background: #b3543f; border-color: #b3543f; }
+  button:disabled { opacity: .45; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 16px; }
+  #status { font-size: 17px; margin-top: 18px; }
+  #live { color: #b3aa9a; font-variant-numeric: tabular-nums; margin-top: 6px; min-height: 24px; }
+  #results {
+    margin-top: 16px; background: #262320; border: 1px solid #3a362f;
+    border-radius: 12px; padding: 12px 14px; white-space: pre-wrap;
+    overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+  }
+  #results:empty { display: none; }
+  .bad { color: #ff8d7d; }
+  textarea {
+    width: 100%; min-height: 110px; margin-top: 12px; border-radius: 10px;
+    border: 1px solid #4a453c; background: #262320; color: #f3efe8;
+    font: 12px/1.4 ui-monospace, monospace; padding: 10px;
+  }
+</style>
+</head>
+<body>
+  <h1>Live uplink test</h1>
+  <p>This measures the one thing we can't measure from the desk: how
+     fast one-second pieces of your voice travel from this phone to the
+     box at the shop, over the real path the live mode will use. Tap
+     Start, talk normally for about two minutes, and that's it — the
+     test finishes on its own at 120 pieces. Nothing here changes the
+     Voice Notes app; the recording stays in a throwaway test store.</p>
+
+  <label>Test intake address (filled in from the app's settings)
+    <input id="intakeUrl" type="url" inputmode="url" autocomplete="off">
+  </label>
+
+  <div class="row">
+    <button id="startBtn" class="primary" type="button">Start test</button>
+    <button id="stopBtn" type="button" disabled>Stop &amp; finish</button>
+  </div>
+
+  <div id="status">Ready when you are.</div>
+  <div id="live"></div>
+  <div id="results"></div>
+  <textarea id="jsonOut" hidden readonly></textarea>
+  <div class="row">
+    <button id="copyBtn" type="button" hidden>Copy results</button>
+  </div>
+
+<script>
+'use strict';
+/* Pass 1(a) diagnostics page (R4 spec, Dec 27, 2026). Reads the
+   app's own saved settings (same origin), streams ~1s chunks to the
+   scratch live intake at the recorded cadence, times every POST, and
+   files the summary twice: on this screen, and on the NAS with the
+   session (clientStats rides the close call). */
+const TARGET_CHUNKS = 120;
+const $ = (id) => document.getElementById(id);
+const settings = (() => {
+  try { return JSON.parse(localStorage.getItem('vn.settings') || 'null'); }
+  catch (e) { return null; }
+})();
+
+let sessionId = null, seq = 0, recorder = null, stream = null;
+let running = false, finishing = false;
+const rtts = [], sendStarts = [], completions = [];
+let failures = 0, totalBytes = 0, startedAt = 0;
+
+function pickMime() {
+  const candidates = [
+    'audio/webm;codecs=opus', 'audio/webm', 'audio/mp4',
+    'audio/ogg;codecs=opus', 'audio/ogg', '',
+  ];
+  if (!window.MediaRecorder) return '';
+  for (const c of candidates) {
+    if (!c || MediaRecorder.isTypeSupported(c)) return c;
+  }
+  return '';
+}
+function median(a) {
+  if (!a.length) return 0;
+  const s = [...a].sort((x, y) => x - y);
+  return s[Math.floor(s.length / 2)];
+}
+function p90(a) {
+  if (!a.length) return 0;
+  const s = [...a].sort((x, y) => x - y);
+  return s[Math.min(s.length - 1, Math.floor(s.length * 0.9))];
+}
+function stats() {
+  let worstGap = 0;
+  for (let i = 1; i < sendStarts.length; i++) {
+    worstGap = Math.max(worstGap, sendStarts[i] - completions[i - 1]);
+  }
+  return {
+    test: 'pass1a-uplink',
+    at: new Date().toISOString(),
+    chunks: rtts.length,
+    failures,
+    totalBytes,
+    durationSecs: Math.round((Date.now() - startedAt) / 100) / 10,
+    medianRttMs: Math.round(median(rtts)),
+    p90RttMs: Math.round(p90(rtts)),
+    maxRttMs: rtts.length ? Math.round(Math.max(...rtts)) : 0,
+    worstGapMs: Math.round(worstGap),
+    partial: rtts.length < TARGET_CHUNKS,
+  };
+}
+function renderLive() {
+  $('live').textContent = running || rtts.length
+    ? `pieces sent: ${rtts.length} · last trip: ${rtts.length ? Math.round(rtts[rtts.length - 1]) : 0} ms` +
+      ` · median so far: ${Math.round(median(rtts))} ms · failed: ${failures}`
+    : '';
+}
+async function post(path, opts) {
+  const res = await fetch($('intakeUrl').value.replace(/\/$/, '') + path, {
+    ...opts,
+    headers: { 'X-VN-Token': settings.token, ...(opts && opts.headers || {}) },
+  });
+  return res;
+}
+async function sendChunk(blob) {
+  const mySeq = seq++;
+  const t0 = performance.now();
+  sendStarts.push(t0);
+  try {
+    const res = await post(`/live/sessions/${sessionId}/chunks`, {
+      method: 'POST',
+      headers: { 'X-Chunk-Seq': String(mySeq), 'Content-Type': blob.type || 'application/octet-stream' },
+      body: blob,
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    await res.json().catch(() => ({}));
+    rtts.push(performance.now() - t0);
+    totalBytes += blob.size;
+  } catch (e) {
+    failures++;
+  }
+  completions.push(performance.now());
+  renderLive();
+  if (rtts.length + failures >= TARGET_CHUNKS && running) finish();
+}
+async function start() {
+  if (!settings || !settings.token) {
+    $('status').innerHTML = '<span class="bad">No saved settings found on this copy. ' +
+      'Open the Voice Notes app once on this phone (Settings filled in), then come back to this page.</span>';
+    return;
+  }
+  $('startBtn').disabled = true;
+  $('status').textContent = 'Opening the test session…';
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mime = pickMime();
+    const res = await post('/live/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mimeType: mime }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.sessionId) throw new Error(data.error || ('HTTP ' + res.status));
+    sessionId = data.sessionId;
+  } catch (e) {
+    $('status').innerHTML = '<span class="bad">Could not start: ' + e.message + '</span>';
+    $('startBtn').disabled = false;
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+  startedAt = Date.now();
+  running = true;
+  $('stopBtn').disabled = false;
+  $('status').textContent = 'Recording — talk normally. This finishes on its own at 120 pieces.';
+  try {
+    if (navigator.wakeLock) await navigator.wakeLock.request('screen');
+  } catch (e) { /* wake lock is a nicety, never a blocker */ }
+  recorder = new MediaRecorder(stream, pickMime() ? { mimeType: pickMime() } : undefined);
+  recorder.addEventListener('dataavailable', (ev) => {
+    if (ev.data && ev.data.size) sendChunk(ev.data);
+  });
+  recorder.start(1000);
+}
+async function finish() {
+  if (finishing || !running) return;
+  finishing = true;
+  running = false;
+  $('stopBtn').disabled = true;
+  $('status').textContent = 'Finishing — filing the numbers…';
+  try { if (recorder && recorder.state !== 'inactive') recorder.stop(); } catch (e) {}
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  // Let the last in-flight chunk POSTs settle before closing.
+  await new Promise((r) => setTimeout(r, 600));
+  const s = stats();
+  try {
+    await post(`/live/sessions/${sessionId}/close`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ finalSeq: seq - 1, clientStats: s }),
+    });
+  } catch (e) { /* the numbers are on screen regardless */ }
+  $('status').textContent = s.partial
+    ? `Done — partial run (${s.chunks} of ${TARGET_CHUNKS} pieces). A partial run still counts; it is labeled as one.`
+    : 'Done — full run. Thank you.';
+  $('results').textContent =
+    `Pieces received: ${s.chunks} of ${TARGET_CHUNKS}${s.partial ? ' (partial run)' : ''}\n` +
+    `Failed sends: ${s.failures}\n` +
+    `Round trip per piece — median ${s.medianRttMs} ms · p90 ${s.p90RttMs} ms · worst ${s.maxRttMs} ms\n` +
+    `Worst gap between pieces: ${s.worstGapMs} ms\n` +
+    `Total audio sent: ${Math.round(s.totalBytes / 1024)} KB over ${s.durationSecs}s`;
+  const out = $('jsonOut');
+  out.hidden = false;
+  out.value = JSON.stringify(s, null, 2);
+  $('copyBtn').hidden = false;
+  renderLive();
+}
+
+(function init() {
+  if (settings && settings.baseUrl) {
+    try {
+      const u = new URL(settings.baseUrl);
+      u.port = '8444';
+      u.pathname = '/';
+      $('intakeUrl').value = u.origin;
+    } catch (e) { /* leave blank for manual entry */ }
+  }
+  $('startBtn').addEventListener('click', start);
+  $('stopBtn').addEventListener('click', finish);
+  $('copyBtn').addEventListener('click', async () => {
+    $('jsonOut').select();
+    try { await navigator.clipboard.writeText($('jsonOut').value); $('copyBtn').textContent = 'Copied'; }
+    catch (e) { document.execCommand('copy'); }
+  });
+})();
+</script>
+</body>
+</html>

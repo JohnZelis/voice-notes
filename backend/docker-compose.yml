@@ -47,7 +47,28 @@ services:
       - voice-notes-hf-cache:/models
       - voice-notes-transcriber-state:/state
 
+  # The live-session service (Build 4, Pass 2 skeleton, Dec 27, 2026):
+  # session create / chunk append / close beside the backend, under
+  # the same token fence. It publishes NO port — reachable only on
+  # this compose network (build spec Pass 2: no new public endpoint).
+  # Session manifests + chunks persist on its own volume so a restart
+  # mid-session loses nothing already received.
+  voice-notes-live:
+    build: ./live
+    image: voice-notes-live
+    container_name: voice-notes-live
+    restart: unless-stopped
+    depends_on:
+      - voice-notes-backend
+    environment:
+      VN_BACKEND_URL: http://voice-notes-backend:8765
+      # Same token as the backend, injected from the deploy .env.
+      VN_TOKEN: "${VN_TOKEN:?VN_TOKEN must be set at deploy time}"
+    volumes:
+      - voice-notes-live-data:/live-data
+
 volumes:
   voice-notes-data:
   voice-notes-hf-cache:
   voice-notes-transcriber-state:
+  voice-notes-live-data:
