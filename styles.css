@@ -20,11 +20,13 @@ body {
 }
 #topbar {
   display: flex; align-items: center; gap: 12px;
-  padding: 10px 14px; background: var(--panel);
+  /* Art Desk F-5: safe-area headroom for the home-screen copy. */
+  padding: calc(10px + env(safe-area-inset-top)) 14px 10px; background: var(--panel);
   border-bottom: 1px solid #3a362f; position: sticky; top: 0; z-index: 5;
 }
 #topbar .title { font-weight: 650; font-size: 18px; }
-#topbar .conn { color: var(--muted); font-size: 13px; flex: 1; }
+#topbar .conn { color: var(--muted); font-size: 13px; flex: 1;
+  min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #topbar .conn.ok { color: var(--ok); }
 #topbar .conn.bad { color: var(--danger); }
 button { font: inherit; }
@@ -41,33 +43,99 @@ button { font: inherit; }
   max-width: 760px; width: 100%; margin: 0 auto;
 }
 .note { display: flex; flex-direction: column; max-width: 86%; }
-.note.mine { align-self: flex-end; align-items: flex-end; }
-.note.theirs { align-self: flex-start; align-items: flex-start; }
+/* Art Desk F-2: buildNoteEl wraps each note in a plain div, so
+   align-self had no flex parent and both sides sat left. The auto
+   margins do the separating; the steps line follows its bubble. */
+.note.mine { align-self: flex-end; align-items: flex-end; margin-left: auto; }
+.note.theirs { align-self: flex-start; align-items: flex-start; margin-right: auto; }
+.note.mine .steps { align-self: flex-end; }
 .bubble {
   padding: 9px 12px; border-radius: 16px; min-height: 44px;
   overflow-wrap: anywhere; white-space: pre-wrap;
 }
 .note.mine .bubble { background: var(--mine); border: 1px solid var(--mine-edge); border-bottom-right-radius: 4px; }
 .note.theirs .bubble { background: var(--theirs); border-bottom-left-radius: 4px; }
-.bubble .clip { display: flex; align-items: center; gap: 10px; }
+.bubble .clip { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .clipbtn {
   background: rgba(255,255,255,.12); border: none; color: var(--text);
   border-radius: 999px; padding: 7px 14px; cursor: pointer; white-space: nowrap;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis;
 }
-.bubble audio { height: 36px; max-width: 220px; }
-.transcript { margin-top: 6px; font-size: 14.5px; color: #efe9dc; }
+/* Art Desk F-3 (interim): the native player fills its row on
+   purpose until the custom player (B-1, a later build) lands. */
+.bubble audio { height: 36px; width: 100%; max-width: 260px; }
+/* Art Desk F-6: the transcript is the permanent record (the audio
+   expires) — it was set smaller than the replies it anchors. */
+.transcript { margin-top: 6px; font-size: 15.5px; color: #efe9dc; }
 .when { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+/* Art Desk S-2: the unheard dot — a reply not yet heard in full. */
+.unheard-dot {
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent); margin-right: 6px; vertical-align: 1px;
+}
+/* Art Desk S-6: the first-run face on an empty thread. */
+#emptyState {
+  text-align: center; color: var(--muted); font-size: 16px;
+  line-height: 1.55; padding: 52px 34px 8px; max-width: 460px;
+  margin: 0 auto;
+}
+#emptyState[hidden] { display: none; }
+/* Art Desk S-5: the recording level meter — bars carry the real mic
+   levels (a scrolling history), never a decoration. */
+#levelMeter {
+  display: none; align-items: flex-end; gap: 2px; height: 22px;
+  max-width: 760px; margin: 8px auto 0; overflow: hidden;
+}
+#levelMeter.show { display: flex; }
+#levelMeter span {
+  flex: none; width: 3px; min-height: 2px; border-radius: 1px;
+  background: var(--accent); opacity: .85;
+}
 .expired { font-size: 13px; color: var(--muted); font-style: italic; }
+/* Build 5 — the reply picture (Art Desk §3): naked in the bubble, no
+ * card chrome; shrink-to-fit, never cropped; nested 10px corners. */
+.replyimg { margin-bottom: 8px; }
+.replyimg img {
+  display: block; margin: 0 auto; max-width: 100%; max-height: 340px;
+  width: auto; height: auto; border-radius: 10px; cursor: pointer;
+}
+.imgph {
+  width: 100%; max-height: 340px; border-radius: 10px;
+  background: rgba(255,255,255,.06); color: var(--muted);
+  font-size: 13px; display: flex; align-items: center; justify-content: center;
+}
+#imgOverlay {
+  position: fixed; inset: 0; z-index: 20;
+  background: rgba(8,7,6,.94);
+  display: flex; align-items: center; justify-content: center;
+}
+#imgOverlay[hidden] { display: none; }
+#imgOverlay img { max-width: 100%; max-height: 100%; object-fit: contain; }
+#imgClose {
+  position: absolute; top: calc(10px + env(safe-area-inset-top)); right: 12px;
+  width: 44px; height: 44px; border-radius: 50%;
+  background: rgba(255,255,255,.12); border: none; color: var(--text);
+  font-size: 18px; cursor: pointer;
+}
 .steps { font-size: 13.5px; color: var(--accent); margin-top: 2px; align-self: flex-start; }
 .chip {
   font-size: 12.5px; color: var(--accent); margin-top: 4px;
   border: 1px solid #57492e; padding: 2px 9px; border-radius: 999px;
+  overflow-wrap: anywhere; max-width: 100%;
 }
 .chip.done { color: var(--ok); border-color: #3f5a34; }
+/* Art Desk F-1: the pill's width was its content's — a long status
+   note (a 64-char token) measured 508px on a 390px screen, clipped at
+   both edges. Capped and wrappable now; radius 14px, because a
+   wrapped note wearing a pill's ends looks broken even contained. */
 .statusnote {
   align-self: center; color: var(--muted); font-size: 13.5px;
-  background: #24211d; border-radius: 999px; padding: 4px 14px;
+  background: #24211d; border-radius: 14px; padding: 5px 14px;
+  max-width: calc(100% - 8px); overflow-wrap: anywhere;
+  text-align: center; line-height: 1.35;
 }
+/* Art Desk S-1: day dividers wear the status note's clothes. */
+.daydiv { margin: 6px 0 2px; }
 #recoveredSlot:empty, #resumeSlot:empty { display: none; }
 .offer {
   margin: 10px 12px 0; padding: 12px 14px; border-radius: 14px;
@@ -90,7 +158,7 @@ button { font: inherit; }
 #micBtn.recording { background: #d43a2a; animation: pulse 1.2s ease-in-out infinite; }
 #micBtn:disabled { opacity: .45; }
 @keyframes pulse { 50% { transform: scale(1.07); } }
-#recStatus { color: var(--muted); font-size: 14.5px; font-variant-numeric: tabular-nums; }
+#recStatus { color: var(--muted); font-size: 14.5px; font-variant-numeric: tabular-nums; min-width: 0; }
 #recStatus.recording { color: var(--danger); }
 #reviewRow {
   display: flex; align-items: center; gap: 10px;
@@ -112,7 +180,8 @@ button { font: inherit; }
 }
 #settingsPanel {
   position: fixed; inset: 0; background: var(--bg); z-index: 10;
-  padding: 22px 18px; overflow-y: auto;
+  /* Art Desk F-5: same safe-area headroom as the topbar. */
+  padding: calc(22px + env(safe-area-inset-top)) 18px 22px; overflow-y: auto;
 }
 #settingsPanel h2 { margin-top: 0; }
 #settingsPanel label { display: block; margin: 16px 0 6px; color: var(--muted); font-size: 14px; }
@@ -122,5 +191,6 @@ button { font: inherit; }
 }
 #settingsPanel .row { display: flex; align-items: center; gap: 12px; margin-top: 16px; }
 #settingsPanel .fineprint { color: var(--muted); font-size: 13px; margin-top: 22px; }
+#testResult { min-width: 0; overflow-wrap: anywhere; }
 #testResult.ok { color: var(--ok); }
 #testResult.bad { color: var(--danger); }
