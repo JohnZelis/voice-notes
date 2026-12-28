@@ -40,6 +40,10 @@ import json
 import os
 import sqlite3
 import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -47,6 +51,28 @@ HOST = os.environ.get("VN_HOST", "0.0.0.0")
 PORT = int(os.environ.get("VN_PORT", "8765"))
 DATA_DIR = os.environ.get("VN_DATA_DIR", "/data")
 TOKEN = os.environ.get("VN_TOKEN", "")
+
+# Build 7 (Engineer push design, Dec 27, 2026): Web Push + the icon
+# badge. The backend stays stdlib-pure — it holds subscription
+# records, computes the badge, builds the payload, and hands send
+# jobs to the sibling voice-notes-push service (the only container
+# with the crypto dependency). VN_PUSH_ENABLED is the kill switch:
+# the build lands dark (default off); with it off the trigger is a
+# no-op while the subscription endpoints still work.
+PUSH_ENABLED = os.environ.get("VN_PUSH_ENABLED", "").lower() in (
+    "1", "true", "yes", "on")
+PUSH_URL = os.environ.get(
+    "VN_PUSH_URL", "http://voice-notes-push:8767").rstrip("/")
+# Build 8 (Engineer live-app integration spec §1, Dec 27, 2026): the
+# backend proxies to the live service over the compose network. The
+# live service publishes no port and speaks no CORS; the backend
+# already terminates the token fence and the CORS allowlist, so the
+# client keeps exactly one base URL and one token.
+LIVE_URL = os.environ.get(
+    "VN_LIVE_URL", "http://voice-notes-live:8766").rstrip("/")
+VAPID_PUBLIC_KEY = os.environ.get("VN_VAPID_PUBLIC_KEY", "")
+APP_URL = "https://johnzelis.github.io/voice-notes/"
+PUSH_TTL_SECS = 24 * 3600
 RETENTION_DAYS = int(os.environ.get("VN_AUDIO_RETENTION_DAYS", "30"))
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -167,6 +193,26 @@ def init_db():
             if col not in cols:
                 conn.execute(
                     f"ALTER TABLE notes ADD COLUMN {col} {decl}")
+        # Build 7: push subscriptions (Engineer push design §1.3).
+        # A new table; no existing column touched. heard_json is the
+        # client's synced heard set — union-merged on every sync,
+        # never replaced (Skeptic C2: heard is monotonic, and a fresh
+        # copy must be able to adopt this history back).
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS push_subscriptions (
+                id INTEGER PRIMARY KEY,
+                endpoint TEXT NOT NULL UNIQUE,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                heard_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT,
+                last_push_at TEXT,
+                last_error TEXT
+            )
+            """
+        )
 
 
 def note_audio_path(note_id, mime):
@@ -447,6 +493,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(200, {"ok": True, "waiting": count})
         if not self._authed():
             return self._error(401, "bad or missing token")
+        if parts == ["api", "push", "vapid-key"]:
+            return self._send_json(200, {"publicKey": VAPID_PUBLIC_KEY})
+        if parts == ["api", "live-awaiting"]:
+            return self._live_awaiting()
+        if len(parts) == 4 and parts[:3] == ["api", "live", "sessions"]:
+            return self._proxy_live("GET", "/live/sessions/" + parts[3],
+                                    None, None, 10)
+        if (len(parts) == 5 and parts[:3] == ["api", "live", "sessions"]
+                and parts[4] == "captions"):
+            query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            suffix = ("?since=" + query.split("since=", 1)[1].split("&")[0]
+                      if "since=" in query else "")
+            return self._proxy_live(
+                "GET", "/live/sessions/" + parts[3] + "/captions" + suffix,
+                None, None, 10)
         if parts == ["api", "notes"]:
             return self._list_notes()
         if len(parts) == 3 and parts[:2] == ["api", "notes"]:
@@ -467,18 +528,60 @@ class Handler(BaseHTTPRequestHandler):
             return self._create_note()
         if parts == ["api", "live-notes"]:
             return self._create_live_note()
+        if parts == ["api", "live", "sessions"]:
+            body = self._read_body()
+            if body is None:
+                return self._error(413, "request too large")
+            return self._proxy_live("POST", "/live/sessions", body,
+                                    "application/json", 10)
+        if len(parts) >= 5 and parts[:3] == ["api", "live", "sessions"]:
+            sid = parts[3]
+            if len(parts) == 6 and parts[4] == "chunks":
+                try:
+                    seq = int(parts[5])
+                    if seq < 0:
+                        raise ValueError
+                except ValueError:
+                    return self._error(400, "chunk sequence must be an"
+                                            " integer >= 0")
+                body = self._read_body()
+                if body is None:
+                    return self._error(413, "chunk too large")
+                return self._proxy_live(
+                    "POST", "/live/sessions/" + sid + "/chunks", body,
+                    self.headers.get("Content-Type")
+                    or "application/octet-stream", 10,
+                    extra_headers={"X-Chunk-Seq": str(seq)})
+            if len(parts) == 5 and parts[4] == "close":
+                body = self._read_body()
+                if body is None:
+                    return self._error(413, "request too large")
+                return self._proxy_live(
+                    "POST", "/live/sessions/" + sid + "/close", body,
+                    "application/json", 30)
+            return self._error(404, "not found")
         if parts == ["api", "status-notes"]:
             return self._create_status_note()
         if parts == ["api", "images"]:
             return self._create_image_note()
         if parts == ["api", "import", "notes"]:
             return self._import_notes()
+        if parts == ["api", "push", "subscriptions"]:
+            return self._push_subscribe()
+        if parts == ["api", "push", "heard"]:
+            return self._push_heard()
+        if parts == ["api", "push", "unsubscribe"]:
+            return self._push_unsubscribe()
         if len(parts) == 4 and parts[:2] == ["api", "notes"]:
             action = parts[3]
             if action == "working":
                 return self._mark_working(parts[2])
             if action == "live-close":
                 return self._live_close(parts[2])
+            if action == "live-claim":
+                return self._live_claim(parts[2])
+            if action == "no-intelligible":
+                return self._no_intelligible(parts[2])
             if action == "transcript":
                 return self._post_transcript(parts[2])
             if action == "reply":
@@ -627,8 +730,228 @@ class Handler(BaseHTTPRequestHandler):
             note_id = cur.lastrowid
         store_image_file(note_id, data, mime)
         self._set_image_columns(note_id, mime, width, height, created)
+        # Build 7 (§1.4): a picture arriving as its own item fires too
+        # — it is a new arrival from Claude in the thread, with the
+        # picture wording (§1.5).
+        self._notify_reply_landed(True)
         row = self._fetch_row(note_id)
         return self._send_json(201, {"ok": True, "note": row_to_note(row)})
+
+    # -- push (Build 7) ---------------------------------------------------
+    # The subscription door, the badge, and the send trigger. Wording
+    # policy lives here and nowhere else (§1.5): the notification says
+    # THAT Muse answered, never what — no content ever rides to the
+    # lock screen.
+    @staticmethod
+    def _badge_for(conn, heard_ids):
+        # §2's one definition, in the frontend's exact shape (Skeptic
+        # C5(ii)): an exclusion, not a kind whitelist, so a future
+        # kind cannot silently split the surfaces.
+        heard = {int(h) for h in heard_ids}
+        rows = conn.execute(
+            "SELECT id FROM notes WHERE kind != 'image'"
+            " AND status = 'replied' AND reply IS NOT NULL"
+        ).fetchall()
+        return sum(1 for r in rows if r[0] not in heard)
+
+    @staticmethod
+    def _heard_set(row):
+        try:
+            return {int(h) for h in json.loads(row["heard_json"] or "[]")}
+        except (ValueError, TypeError):
+            return set()
+
+    def _push_subscribe(self):
+        payload = self._read_json()
+        sub = (payload or {}).get("subscription") or {}
+        endpoint = sub.get("endpoint") or ""
+        keys = sub.get("keys") or {}
+        # Skeptic C7: endpoints are validated at the door — the push
+        # service only ever POSTs where this door has admitted.
+        parsed = urllib.parse.urlparse(endpoint)
+        host = parsed.hostname or ""
+        if (parsed.scheme != "https" or not (
+                host == "web.push.apple.com"
+                or host.endswith(".push.apple.com"))):
+            return self._error(400, "subscription endpoint refused")
+        if not keys.get("p256dh") or not keys.get("auth"):
+            return self._error(400, "subscription keys required")
+        heard_in = (payload or {}).get("heardIds") or []
+        now = now_iso()
+        with db() as conn:
+            row = conn.execute(
+                "SELECT * FROM push_subscriptions WHERE endpoint = ?",
+                (endpoint,)).fetchone()
+            if row is None:
+                cur = conn.execute(
+                    "INSERT INTO push_subscriptions (endpoint, p256dh,"
+                    " auth, heard_json, created_at, last_seen_at)"
+                    " VALUES (?, ?, ?, '[]', ?, ?)",
+                    (endpoint, keys["p256dh"], keys["auth"], now, now))
+                sub_id = cur.lastrowid
+                heard = set()
+            else:
+                sub_id = row["id"]
+                heard = self._heard_set(row)
+                conn.execute(
+                    "UPDATE push_subscriptions SET p256dh = ?, auth = ?,"
+                    " last_seen_at = ? WHERE id = ?",
+                    (keys["p256dh"], keys["auth"], now, sub_id))
+            # Skeptic C2: heard sync is union-merge, never replace —
+            # and the stored set rides the response back, so a fresh
+            # copy adopts the thread's heard history (see _push_heard).
+            heard |= {int(h) for h in heard_in
+                      if isinstance(h, int) or str(h).isdigit()}
+            conn.execute(
+                "UPDATE push_subscriptions SET heard_json = ?"
+                " WHERE id = ?",
+                (json.dumps(sorted(heard)), sub_id))
+            badge = self._badge_for(conn, heard)
+        return self._send_json(200, {
+            "ok": True, "subscriptionId": sub_id, "badge": badge,
+            "heardIds": sorted(heard)})
+
+    def _push_heard(self):
+        payload = self._read_json()
+        sub_id = (payload or {}).get("subscriptionId")
+        heard_in = (payload or {}).get("heardIds") or []
+        with db() as conn:
+            row = conn.execute(
+                "SELECT * FROM push_subscriptions WHERE id = ?",
+                (sub_id,)).fetchone()
+            if row is None:
+                return self._error(404, "no such subscription")
+            heard = self._heard_set(row)
+            heard |= {int(h) for h in heard_in
+                      if isinstance(h, int) or str(h).isdigit()}
+            conn.execute(
+                "UPDATE push_subscriptions SET heard_json = ?,"
+                " last_seen_at = ? WHERE id = ?",
+                (json.dumps(sorted(heard)), now_iso(), row["id"]))
+            badge = self._badge_for(conn, heard)
+        return self._send_json(200, {
+            "ok": True, "badge": badge, "heardIds": sorted(heard)})
+
+    def _push_unsubscribe(self):
+        payload = self._read_json()
+        endpoint = (payload or {}).get("endpoint") or ""
+        with db() as conn:
+            conn.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint = ?",
+                (endpoint,))
+        return self._send_json(200, {"ok": True})
+
+    @staticmethod
+    def _push_payload(badge, picture):
+        # §1.5: one payload shape for both iOS paths. app_badge rides
+        # at the root AND inside the notification — the sources
+        # disagreed about the location, so both carry it and the
+        # on-device battery rules. Body strings are the only wording:
+        # content-free by construction.
+        if picture:
+            body, tag = "Muse sent a picture", "buzz-picture"
+        elif badge > 1:
+            body, tag = f"{badge} replies are waiting", "buzz-reply"
+        else:
+            body, tag = "Muse replied to your note", "buzz-reply"
+        badge = str(badge)
+        return {
+            "web_push": 8030,
+            "notification": {
+                "title": "Buzz",
+                "body": body,
+                "navigate": APP_URL,
+                "tag": tag,
+                "app_badge": badge,
+            },
+            "app_badge": badge,
+            "mutable": True,
+        }
+
+    def _notify_reply_landed(self, picture=False):
+        # §1.4's choke point: called from _post_reply's success path
+        # and from _create_image_note — nowhere else. (_post_reply_
+        # audio, _post_reply_image, _post_transcript, status notes,
+        # _live_close, and _import_notes deliberately never fire: the
+        # reply's landing is the one buzz-worthy event, and a bulk
+        # import must never buzz per row — Skeptic C5(i).)
+        # §1.8: with the kill switch off this is a no-op; otherwise it
+        # only starts a daemon thread — the reply response never waits
+        # on push.
+        if not PUSH_ENABLED:
+            return
+        with db() as conn:
+            subs = conn.execute(
+                "SELECT * FROM push_subscriptions").fetchall()
+            jobs = []
+            for row in subs:
+                badge = self._badge_for(conn, self._heard_set(row))
+                jobs.append({
+                    "subscriptionId": row["id"],
+                    "subscription": {
+                        "endpoint": row["endpoint"],
+                        "keys": {"p256dh": row["p256dh"],
+                                 "auth": row["auth"]},
+                    },
+                    "payload": self._push_payload(badge, picture),
+                    "ttl": PUSH_TTL_SECS,
+                })
+        if not jobs:
+            return
+        threading.Thread(
+            target=self._push_send, args=(jobs,), daemon=True).start()
+
+    def _push_send(self, jobs):
+        # Skeptic C3: this thread AWAITS the push service's response
+        # (inside the 2-second timeout) and processes the results
+        # itself — 404/410 deletes the row, success stamps
+        # last_push_at, anything else stamps last_error. Nothing
+        # discards the results; a failure is a log line and a stamp,
+        # never a failed reply and never a retry.
+        try:
+            req = urllib.request.Request(
+                PUSH_URL + "/send",
+                data=json.dumps({"jobs": jobs}).encode(),
+                headers={"Content-Type": "application/json",
+                         "X-VN-Token": TOKEN},
+                method="POST")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                results = json.loads(resp.read()).get("results", [])
+        except Exception as e:
+            print(f"push: send failed: {e}", file=sys.stderr, flush=True)
+            self._push_stamp(jobs, None, f"transport-error: {e}")
+            return
+        by_id = {r.get("subscriptionId"): r for r in results}
+        for job in jobs:
+            r = by_id.get(job["subscriptionId"])
+            if r is None:
+                self._push_stamp([job], None, "no result from push service")
+            elif r.get("status") in (404, 410):
+                with db() as conn:
+                    conn.execute(
+                        "DELETE FROM push_subscriptions WHERE id = ?",
+                        (job["subscriptionId"],))
+            elif isinstance(r.get("status"), int) and r["status"] < 300:
+                self._push_stamp([job], now_iso(), None)
+            else:
+                self._push_stamp(
+                    [job], None,
+                    f"status {r.get('status')}: {r.get('detail', '')}"[:300])
+
+    @staticmethod
+    def _push_stamp(jobs, pushed_at, error):
+        with db() as conn:
+            for job in jobs:
+                if error:
+                    conn.execute(
+                        "UPDATE push_subscriptions SET last_error = ?"
+                        " WHERE id = ?",
+                        (error, job["subscriptionId"]))
+                else:
+                    conn.execute(
+                        "UPDATE push_subscriptions SET last_push_at = ?,"
+                        " last_error = NULL WHERE id = ?",
+                        (pushed_at, job["subscriptionId"]))
 
     def _create_note(self):
         body = self._read_body()
@@ -714,15 +1037,137 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         with open(note_audio_path(row["id"], mime), "wb") as f:
             f.write(data)
+        # Build 8 (§6.1): the close transition rides the SAME update —
+        # status moves working -> assembled as the audio, duration,
+        # partial mark, and provenance land. No live note may rest in
+        # 'working' after close.
         with db() as conn:
             conn.execute(
                 "UPDATE notes SET mime_type = ?, duration_ms = ?,"
-                " partial = ?, live_provenance = ?, status_text = ?"
-                " WHERE id = ?",
+                " partial = ?, live_provenance = ?, status_text = ?,"
+                " status = 'assembled'"
+                " WHERE id = ? AND status = 'working'",
                 (mime, duration_ms, 1 if payload.get("partial") else 0,
                  json.dumps(provenance), payload.get("statusText"),
                  row["id"]),
             )
+        row = self._fetch_row(note_id)
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    # -- Build 8: the live proxy (§1) ------------------------------------
+    def _proxy_live(self, method, path, body, content_type, timeout,
+                    extra_headers=None):
+        # The proxy is dumb: one attempt, status and body returned
+        # verbatim. No proxy-side retry — the client's same-sequence
+        # retry is the recovery, and the live service's duplicate
+        # handling is what makes it safe. A timeout is a 504 and a
+        # connection failure a 502, both in the backend's error shape,
+        # never a hung request.
+        headers = {"X-VN-Token": TOKEN}
+        if content_type:
+            headers["Content-Type"] = content_type
+        if extra_headers:
+            headers.update(extra_headers)
+        req = urllib.request.Request(
+            LIVE_URL + path, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read()
+                return self._send_bytes(resp.status, data,
+                                        "application/json")
+        except urllib.error.HTTPError as e:
+            return self._send_bytes(e.code, e.read(), "application/json")
+        except TimeoutError:
+            return self._error(504, "live service unreachable")
+        except urllib.error.URLError:
+            return self._error(502, "live service unreachable")
+
+    # -- Build 8: the live record (§6) ------------------------------------
+    def _live_awaiting(self):
+        # §6.3's doorbell poll + §14.4(2)'s stale-working surfacing.
+        # The payload carries record fields only — note id, status,
+        # the transcript OF RECORD, and the fields the worker composes
+        # from. No caption text, no caption field, in any shape (C2).
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM notes WHERE kind = 'live'"
+                " AND status = 'assembled' AND transcript IS NOT NULL"
+                " AND reply IS NULL ORDER BY id").fetchall()
+            claimed = conn.execute(
+                "SELECT * FROM notes WHERE kind = 'live'"
+                " AND status = 'working'"
+                " AND live_provenance IS NOT NULL").fetchall()
+            stale = conn.execute(
+                "SELECT * FROM notes WHERE kind = 'live'"
+                " AND status = 'working'"
+                " AND live_provenance IS NULL").fetchall()
+        now = datetime.now(timezone.utc)
+        findings = []
+        for r in claimed:
+            # A claimed note with no reply after 5 minutes is surfaced
+            # (§6.3's stuck-claim recovery — a finding, not a routine).
+            try:
+                created = datetime.fromisoformat(
+                    r["created_at"].replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if (now - created).total_seconds() > 300:
+                findings.append({"noteId": r["id"], "kind": "claimed-stale"})
+        for r in stale:
+            # An open-session note older than the 600s cap plus margin
+            # whose session never closed (§14.4(2)).
+            try:
+                created = datetime.fromisoformat(
+                    r["created_at"].replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if (now - created).total_seconds() > 660:
+                findings.append({"noteId": r["id"], "kind": "never-closed"})
+        return self._send_json(200, {
+            "ok": True, "count": len(rows),
+            "notes": [row_to_note(r) for r in rows],
+            "findings": findings})
+
+    def _live_claim(self, note_id):
+        # §6.3 + §14.4(4): the claim is ONE conditional UPDATE and the
+        # rowcount is the verdict — no fetch-then-act shape. Exactly
+        # one claim can ever succeed, so exactly one worker answers.
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        with db() as conn:
+            cur = conn.execute(
+                "UPDATE notes SET status = 'working' WHERE id = ?"
+                " AND status = 'assembled' AND transcript IS NOT NULL"
+                " AND reply IS NULL", (row["id"],))
+            claimed = cur.rowcount
+        if claimed == 0:
+            return self._error(409, "note is not claimable")
+        row = self._fetch_row(note_id)
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    def _no_intelligible(self, note_id):
+        # §6.2 + §14.4(5): the sidecar's empty result on a live note
+        # is a handled outcome, landed by ONE conditional UPDATE —
+        # the §6.4 sentence becomes statusText (only if not already
+        # set) and the status moves to the terminal 'unintelligible'
+        # in the same statement. Any other state: 409, writes nothing.
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        sentence = "Live session — no intelligible audio was captured."
+        with db() as conn:
+            cur = conn.execute(
+                "UPDATE notes SET status = 'unintelligible',"
+                " status_text = CASE WHEN status_text IS NULL OR"
+                " status_text = '' THEN ? ELSE status_text END"
+                " WHERE id = ? AND kind = 'live'"
+                " AND status = 'assembled' AND transcript IS NULL",
+                (sentence, row["id"]))
+            moved = cur.rowcount
+        if moved == 0:
+            return self._error(409, "note is not an assembled live note"
+                                    " without a transcript")
         row = self._fetch_row(note_id)
         return self._send_json(200, {"ok": True, "note": row_to_note(row)})
 
@@ -767,12 +1212,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "transcript required")
         if row["transcript"] is not None:
             return self._error(409, "transcript already set")
+        # Build 8 (§14.4(7)): the write is conditional in the same
+        # spirit as Build 7's reply fence — a transcript can never
+        # land beside the terminal 'unintelligible' state, so the
+        # no-intelligible race has exactly one winner by construction.
         with db() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE notes SET transcript = ?, transcript_source ="
-                " 'sidecar', transcript_at = ? WHERE id = ?",
+                " 'sidecar', transcript_at = ? WHERE id = ?"
+                " AND transcript IS NULL AND status != 'unintelligible'",
                 (transcript, now_iso(), row["id"]),
             )
+            if cur.rowcount == 0:
+                return self._error(409, "transcript already set")
         row = self._fetch_row(note_id)
         return self._send_json(200, {"ok": True, "note": row_to_note(row)})
 
@@ -825,15 +1277,27 @@ class Handler(BaseHTTPRequestHandler):
                 "supersededBy": "worker-reply",
             })
             t_source, t_at = "worker", replied
+        # Build 7 (Skeptic C1): the write itself is conditional, so
+        # exactly-once holds against racing posts by construction,
+        # not by the check above (which two racing POSTs could both
+        # pass). Only a rowcount of 1 proceeds — image handling, the
+        # response, and the push trigger all hang off it; a rowcount
+        # of 0 IS the 409 path. (Named honestly: across a backend
+        # crash in the commit→trigger window the guarantee is
+        # at-most-once — one banner may be lost; the badge self-heals
+        # on next contact, §2.)
         with db() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE notes SET status = 'replied', replied_at = ?,"
                 " transcript = ?, transcript_source = ?,"
                 " transcript_at = ?, transcript_superseded = ?,"
-                " reply = ?, triage_json = ? WHERE id = ?",
+                " reply = ?, triage_json = ? WHERE id = ?"
+                " AND status != 'replied'",
                 (replied, new_transcript, t_source, t_at, t_superseded,
                  payload["reply"], triage_json, row["id"]),
             )
+            if cur.rowcount == 0:
+                return self._error(409, "note already replied")
         audio_b64 = payload.get("replyAudioBase64")
         if audio_b64 and self._store_reply_audio(
                 row["id"], audio_b64, payload.get("replyAudioMimeType")):
@@ -868,6 +1332,10 @@ class Handler(BaseHTTPRequestHandler):
                     image_refused = reason
             else:
                 image_refused = reason
+        # Build 7 (§1.4): the reply has landed — the one push trigger
+        # on this path. Fire-and-forget (§1.8); the response below is
+        # composed exactly as before whether push is up, down, or off.
+        self._notify_reply_landed(False)
         row = self._fetch_row(note_id)
         resp = {"ok": True, "note": row_to_note(row)}
         if image_refused:

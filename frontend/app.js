@@ -73,12 +73,42 @@ async function apiGet(path) {
   if (!res.ok) throw new Error('backend ' + res.status);
   return res.json();
 }
+// Build 8 (John's home-screen screenshot, Dec 27; Engineer §16,
+// E-070): a fresh context starts with no heard set at all, so the
+// ENTIRE history counted as unheard — the pill read "↓ 66 unheard"
+// on first launch. The first-run baseline, as ruled:
+//   - First run ⟺ vn.heard is ABSENT entirely (getItem === null).
+//     A present-but-empty vn.heard is NOT a first run — no baseline.
+//   - On first run, in the same task that processes the first
+//     successful fetch's response and BEFORE the pill is first
+//     rendered: every reply in that response is written into heard,
+//     vn.heard is persisted ALWAYS (even an empty seed — first run
+//     fires at most once per context), and only then syncHeard()
+//     runs (seed-then-sync; the union-merge carries the baseline
+//     into this install's own subscription row only).
+//   - A reply first seen in any later fetch counts unheard
+//     normally. The baseline derives from the thread, locally —
+//     §16.3 strikes any cross-subscription adoption, and none is
+//     built.
+function seedHeardOnFirstRun() {
+  if (localStorage.getItem(LS_HEARD) !== null) return;
+  notes.forEach(function (n) {
+    if (n.kind !== 'image' && n.status === 'replied' && n.reply && !heard[n.id]) {
+      heard[n.id] = true;
+    }
+  });
+  saveJson(LS_HEARD, heard);
+  syncHeard();
+}
 async function fetchNotes() {
   if (!settings.baseUrl) { backendOk = null; renderConn(); return; }
   try {
     var data = await apiGet('/api/notes?limit=200');
     backendOk = true;
     notes = data.notes || [];
+    // §16: the baseline is computed and persisted synchronously
+    // here, before renderThread renders the pill for the first time.
+    seedHeardOnFirstRun();
     renderThread();
     // Build 7 (§2, writer 1): whenever the app is touched, the badge
     // is set from the device's own count — the authority — and the
@@ -309,6 +339,11 @@ function setRecStatus(text, recording) {
   el.className = recording ? 'recording' : '';
 }
 async function startRecording() {
+  if (typeof live !== 'undefined' && live) {
+    // L-3: one mic owner — the live session has it.
+    setRecStatus('Live session in progress — tap the bar above to go back in', false);
+    return;
+  }
   if (recoveredDraft) {
     setRecStatus('Send or discard the recovered recording first', false);
     return;
@@ -491,7 +526,7 @@ function chipHtml(triage) {
 }
 // Build 6: bumped whenever the render shape changes, so an upgrade
 // re-renders every note once instead of leaving stale DOM behind.
-var RENDER_V = 'b6';
+var RENDER_V = 'b7-live';
 function noteSignature(n) {
   // Build 5: the image fields ride the signature — hasReplyImage and
   // the dimensions per the design §3, and replyImageAt per Skeptic
@@ -499,10 +534,16 @@ function noteSignature(n) {
   // still re-render, and only the landing stamp changes then.
   // Build 6: the heard flag (S-2's dot clears without a data change)
   // and the fold state (B-4) ride along for the same reason.
+  // Build 8 (§6.1 + Skeptic C9): all five live render inputs ride —
+  // status, transcript presence, statusText (both already here),
+  // partial, and liveProvenance.closeReason — so every live
+  // transition re-renders the note once.
   return JSON.stringify([RENDER_V, n.status, n.transcript, n.reply, n.hasNoteAudio,
     n.hasReplyAudio, n.audioExpired, n.statusText, n.repliedAt,
     n.kind, n.hasReplyImage, n.replyImageWidth, n.replyImageHeight,
     n.replyImageAt,
+    n.partial ? 1 : 0,
+    n.liveProvenance ? (n.liveProvenance.closeReason || '') : '',
     n.reply && heard[n.id] ? 'heard' : '',
     n.reply && foldOpen[n.id] ? 'open' : '',
     n.triage ? [n.triage.class, n.triage.state] : null]);
@@ -574,7 +615,14 @@ function clearSentenceHighlight(noteId) {
 // S-3: the waiting/working line ticks — a live elapsed turns a frozen
 // sentence ("is it stuck?") into information ("still coming, 0:12").
 function stepsText(state, sinceIso) {
-  var label = state === 'working' ? 'Muse is answering…' : 'Waiting for Muse…';
+  // Build 8 (§6.1): a live note's pending faces ride the same ticking
+  // line — Transcribing… while its transcript is owed, Muse is
+  // answering… once claimed — in the existing pattern.
+  var label = state === 'working' ? 'Muse is answering…'
+    : state === 'live-transcribing' ? 'Transcribing…'
+    : state === 'live-answer' ? 'Muse is answering…'
+    : state === 'live-open' ? 'Live session in progress…'
+    : 'Waiting for Muse…';
   var t = new Date(sinceIso).getTime();
   if (isNaN(t)) return label;
   return label + ' ' + fmtDur(Date.now() - t);
@@ -680,26 +728,75 @@ function buildNoteEl(n) {
   var bubble = document.createElement('div');
   bubble.className = 'bubble';
   var inner = '';
-  if (n.audioExpired) {
-    inner += '<div class="expired">Audio expired — kept for 30 days</div>';
-  } else if (n.hasNoteAudio) {
-    inner += '<div class="clip" data-clip="note">' + clipButtonHtml('note', n.durationMs) + '</div>';
+  // Build 8 (§13 + L-9 + A-2): a live note keys every live face on
+  // kind === 'live', and on nothing else. The when line carries the
+  // "Live session ·" prefix from the note's first appearance.
+  var whenPrefix = n.kind === 'live' ? 'Live session · ' : '';
+  var totalLoss = n.kind === 'live' && !n.transcript &&
+    !!n.statusText && (n.durationMs === 0 || n.status === 'unintelligible');
+  if (n.status === 'unintelligible') {
+    // A-2: the terminal face — the §6.4 sentence is the bubble's
+    // whole text. No waiting furniture of any kind: no steps line,
+    // no reply bubble, no triage chip, no unheard machinery.
+    inner += '<div>' + esc(n.statusText || '') + '</div>';
+  } else {
+    if (n.audioExpired) {
+      inner += '<div class="expired">Audio expired — kept for 30 days</div>';
+    } else if (n.hasNoteAudio) {
+      inner += '<div class="clip" data-clip="note">' + clipButtonHtml('note', n.durationMs) + '</div>';
+    }
+    if (n.transcript) {
+      inner += '<div class="transcript">' + esc(n.transcript) + '</div>';
+    } else if (totalLoss) {
+      // §14.10: a zero-audio record wears the no-intelligible face,
+      // never the partial wording.
+      inner += '<div>' + esc(n.statusText) + '</div>';
+    }
   }
-  if (n.transcript) inner += '<div class="transcript">' + esc(n.transcript) + '</div>';
-  inner += '<div class="when">' + esc(fmtWhen(n.createdAt)) + '</div>';
+  inner += '<div class="when">' + esc(whenPrefix + fmtWhen(n.createdAt)) + '</div>';
   bubble.innerHTML = inner;
   mine.appendChild(bubble);
-  var chipWrap = document.createElement('div');
-  chipWrap.innerHTML = chipHtml(n.triage);
-  if (chipWrap.firstChild) mine.appendChild(chipWrap.firstChild);
+  if (n.status !== 'unintelligible') {
+    var chipWrap = document.createElement('div');
+    chipWrap.innerHTML = chipHtml(n.triage);
+    if (chipWrap.firstChild) mine.appendChild(chipWrap.firstChild);
+    // L-9: the partial face — a chip in the note's own bubble area,
+    // plain words, a gap count only when the record carries one.
+    // Total loss never wears it (§14.10).
+    if (n.partial && !totalLoss) {
+      var pchip = document.createElement('div');
+      pchip.className = 'chip partial';
+      var ptext = "Partial — part of this session didn't arrive";
+      var gaps = n.liveProvenance && n.liveProvenance.gaps;
+      if (gaps && gaps.length) {
+        ptext += ' · ' + gaps.length + (gaps.length === 1 ? ' gap' : ' gaps');
+      }
+      pchip.textContent = ptext;
+      mine.appendChild(pchip);
+    }
+  }
   if (n.status === 'waiting' || n.status === 'working') {
     // S-3: the line ticks (see tickSteps) — vnSince/vnState carry the
-    // metadata the 1-second updater needs.
+    // metadata the 1-second updater needs. A live note in 'working'
+    // with no provenance is an OPEN session, not an answer in
+    // flight; a claimed live note (provenance set) is Muse
+    // answering, and wears the working line as usual.
     var st = document.createElement('div');
     st.className = 'steps';
-    st.vnSince = n.createdAt; st.vnState = n.status;
-    st.textContent = stepsText(n.status, n.createdAt);
+    st.vnSince = n.createdAt;
+    st.vnState = (n.kind === 'live' && n.status === 'working' &&
+      !n.liveProvenance) ? 'live-open' : n.status;
+    st.textContent = stepsText(st.vnState, n.createdAt);
     mine.appendChild(st);
+  } else if (n.kind === 'live' && n.status === 'assembled') {
+    // §6.1: the assembled pending face — Transcribing… until the
+    // sidecar's transcript lands, Muse is answering… after.
+    var lst = document.createElement('div');
+    lst.className = 'steps';
+    lst.vnSince = n.createdAt;
+    lst.vnState = n.transcript ? 'live-answer' : 'live-transcribing';
+    lst.textContent = stepsText(lst.vnState, n.createdAt);
+    mine.appendChild(lst);
   }
   root.appendChild(mine);
 
@@ -729,9 +826,20 @@ function buildNoteEl(n) {
     // S-2: the unheard dot — a reply John hasn't heard in full says
     // so at a glance. (A standalone picture's caption has no voice to
     // hear; it never wears the dot — that branch returns earlier.)
+    // Build 8 (Art Desk D-2): while the reply is unheard, its when
+    // row carries a Mark heard button at its right end — the dot and
+    // its dismissal on the same line, in words.
     var dot = heard[n.id] ? '' : '<span class="unheard-dot"></span>';
-    rInner += '<div class="when">' + dot + esc(whenText) + '</div>';
+    if (!heard[n.id]) {
+      rInner += '<div class="when-row"><div class="when">' + dot +
+        esc(whenText) + '</div>' +
+        '<button class="markheard" type="button">Mark heard</button></div>';
+    } else {
+      rInner += '<div class="when">' + dot + esc(whenText) + '</div>';
+    }
     rb.innerHTML = rInner;
+    var mh = rb.querySelector('.markheard');
+    if (mh) mh.addEventListener('click', function () { dismissHeard([n.id]); });
     theirs.appendChild(rb);
     root.appendChild(theirs);
     var more = root.querySelector('.readmore');
@@ -958,9 +1066,11 @@ function renderThread() {
   dayDividers.forEach(function (div, k) {
     if (!usedDays.has(k)) { div.remove(); dayDividers.delete(k); }
   });
+  // H-3: the pill class lands BEFORE the stick-to-bottom scroll, so
+  // the landing is computed against the padded height.
+  updateUnheardPill();
   if (stickBottom) thread.scrollTop = thread.scrollHeight;
   updateEmptyState();
-  updateUnheardPill();
 }
 // S-6: an empty thread introduces itself in one breath — what this
 // place is and what to do — instead of a blank screen and an errand.
@@ -979,8 +1089,24 @@ function unheardReplies() {
 function updateUnheardPill() {
   var pill = $('unheardPill');
   if (!pill) return;
+  // L-3 as amended by H-3: the pill's bottom is the composer's
+  // height + 12px, so it can never land on the live bar or the
+  // review row; and while the pill is shown, #thread carries
+  // .pill-shown (68px bottom padding) so the last bubble clears it
+  // at the scroll's end stop.
+  try {
+    var comp = $('composer');
+    if (comp && comp.offsetHeight) {
+      pill.style.bottom = (comp.offsetHeight + 12) + 'px';
+    }
+  } catch (e) { /* the static fallback in CSS stands */ }
+  var thread = $('thread');
   var un = unheardReplies();
-  if (!un.length) { pill.hidden = true; return; }
+  if (!un.length) {
+    pill.hidden = true;
+    if (thread) thread.classList.remove('pill-shown');
+    return;
+  }
   var show = true;
   try {
     var first = noteEls.get(un[0].id);
@@ -990,8 +1116,38 @@ function updateUnheardPill() {
       if (r.bottom > tr.top + 8 && r.top < tr.bottom - 8) show = false;
     }
   } catch (e) { /* geometry unavailable — showing the pill is the safe side */ }
-  pill.textContent = '↓ ' + un.length + ' unheard';
+  var main = pill.querySelector('.pill-main');
+  if (main) main.textContent = '↓ ' + un.length + ' unheard';
   pill.hidden = !show;
+  // H-3: the thread class follows the pill's own show/hide. If the
+  // class changed while the thread was stuck to the bottom, re-land
+  // the scroll against the new padded height.
+  if (thread) {
+    var was = thread.classList.contains('pill-shown');
+    if (show && !was) {
+      var stuck = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 220;
+      thread.classList.add('pill-shown');
+      if (stuck) thread.scrollTop = thread.scrollHeight;
+    } else if (!show && was) {
+      thread.classList.remove('pill-shown');
+    }
+  }
+}
+// Build 8 (Engineer §11 + Art Desk A-3): the unheard dismiss is its
+// OWN local operation — set heard, persist, recount the badge, sync,
+// re-render — and nothing else. It never routes through
+// completePlayback, never clears the playback-progress record, and
+// never touches the resume slot; the resume banner hides by its own
+// render rule (it renders only for a still-unheard reply).
+function dismissHeard(ids) {
+  if (!ids || !ids.length) return;
+  ids.forEach(function (id) { heard[id] = true; });
+  saveJson(LS_HEARD, heard);
+  setBadge(unheardReplies().length);
+  syncHeard();
+  renderThread();
+  updateUnheardPill();
+  renderDiag();
 }
 function jumpToUnheard() {
   var un = unheardReplies();
@@ -1121,6 +1277,12 @@ async function speakReply(note) {
   speakDevice(note, false);
 }
 function checkAutoSpeak() {
+  // Build 8 (Skeptic C8, §14.8): while a live session's mic is
+  // streaming, auto-speak is DEFERRED — a reply landing mid-session
+  // is never played into the open recording. The id stays in
+  // seenPending; the deferral releases at close, when the standing
+  // path applies as usual.
+  if (typeof live !== 'undefined' && live && live.streaming) return;
   notes.forEach(function (n) {
     if (n.status === 'replied' && n.reply && seenPending.has(n.id) && !heard[n.id]) {
       seenPending.delete(n.id);
@@ -1170,6 +1332,10 @@ function maybeResumePlayback() {
     showResumeBanner(note, p);
   };
   var showResumeBanner = function (note2) {
+    // A-3's render rule: the banner renders only for a reply that is
+    // still unheard — a dismissed (or otherwise heard) reply never
+    // keeps wearing a "Hear the rest" offer.
+    if (heard[note2.id]) { slot.innerHTML = ''; return; }
     slot.innerHTML = '';
     var div = document.createElement('div');
     div.className = 'offer';
@@ -1413,6 +1579,641 @@ function releaseWakeLock() {
   }
 }
 
+// ---------------------------------------------------------------- live (Build 8)
+// Live mode inside the app (Engineer integration spec §§3–5, §14;
+// Art Desk L-1…L-9 as amended by A-1…A-8). One MediaRecorder, 1000ms
+// timeslice, sequence numbers from 0, a FIFO queue with one chunk
+// POST in flight, same-sequence retries, no renumbering. Captions
+// are display-only: rendered here, never stored, never sent.
+// The four §14.13 faces are built to Addendum 2: A-5 struggling
+// (.behind, hysteresis 5-in / 2-out), A-6 the dead teardown, A-7
+// caption-less (face set from the create response's captionsEnabled
+// boolean, §15/E-069 — the poll never sets it), A-8 the recovery
+// offer's re-presentation.
+var LS_LIVE = 'vn.liveSession';
+var LS_LIVE_SEEN = 'vn.liveOfferSeen';
+var live = null;          // the open session's client state, or null
+var livePanelOpen = false;
+var recoveryCtx = null;   // {marker, action: 'close'|'goto'}
+
+function liveMarkerSave() {
+  if (!live) return;
+  saveJson(LS_LIVE, {
+    sessionId: live.sessionId, noteId: live.noteId,
+    startedAt: live.startedAt, lastSeq: live.nextSeq - 1,
+    mimeType: live.mimeType
+  });
+}
+function liveMarkerLoad() { return loadJson(LS_LIVE, null); }
+function liveMarkerClear() { localStorage.removeItem(LS_LIVE); }
+function liveSleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+async function liveApi(method, path, body, contentType) {
+  var opts = { method: method, headers: apiHeaders() };
+  if (body !== undefined && body !== null) {
+    opts.body = body;
+    if (contentType) opts.headers['Content-Type'] = contentType;
+  }
+  return fetch(apiUrl(path), opts);
+}
+
+// ---------------------------------------------------------- live band
+function setLiveBand(mode, text) {
+  var band = $('liveBand');
+  if (!band) return;
+  band.className = 'live-band' + (mode ? ' ' + mode : '');
+  if (mode === 'dead') {
+    // A-6: the dot is removed from the DOM, not hidden — a mic
+    // capturing nothing may not wear a live signifier of any kind.
+    band.innerHTML = '<span id="liveBandText"></span>';
+  } else if (!band.querySelector('.band-dot')) {
+    band.innerHTML = '<span class="band-dot"></span><span id="liveBandText"></span>';
+  }
+  $('liveBandText').textContent = text;
+}
+function liveElapsedMs() {
+  return live ? Date.now() - live.startedAt : 0;
+}
+function renderLiveBand() {
+  if (!live) return;
+  var clock = $('liveClock');
+  var elapsed = fmtDur(liveElapsedMs());
+  if (liveElapsedMs() >= 9 * 60000 && !live.dead) {
+    clock.innerHTML = esc(elapsed) + ' <span class="cap">· ends at 10:00</span>';
+  } else {
+    clock.textContent = elapsed;
+  }
+  if (live.dead) return;   // A-6: the clock stopped at the final time
+  if (live.closing) { setLiveBand('ready', 'Saving your note…'); return; }
+  if (live.outageSince) {
+    setLiveBand('out', 'Connection out — still recording on your phone · out ' +
+      fmtDur(Date.now() - live.outageSince));
+    return;
+  }
+  if (live.streaming && live.behind) {
+    setLiveBand('behind', "Live — I'm listening · sending is behind " +
+      fmtDur(liveQueueDepth() * 1000));
+    return;
+  }
+  if (live.streaming) { setLiveBand('', "Live — I'm listening"); return; }
+  if (live.created) { setLiveBand('ready', 'Ready — tap Talk when you are'); return; }
+  setLiveBand('ready', 'Starting the live session…');
+}
+function renderLiveBar() {
+  var bar = $('liveBar');
+  if (!bar) return;
+  if (!live) { bar.hidden = true; return; }
+  if (live.dead && live.deadDismissed) { bar.hidden = true; return; }
+  if (livePanelOpen) { bar.hidden = true; return; }
+  bar.hidden = false;
+  bar.classList.toggle('dead', !!live.dead);
+  bar.classList.toggle('out', !live.dead && !!live.outageSince);
+  var text = bar.querySelector('.lb-text');
+  if (live.dead) {
+    text.textContent = 'Live session ended — tap to see';
+  } else if (live.outageSince) {
+    text.textContent = 'Live · connection out… — tap to see';
+  } else if (live.behind) {
+    text.textContent = 'Live · ' + fmtDur(liveElapsedMs()) + ' — sending is behind';
+  } else if (live.streaming) {
+    text.textContent = 'Live · ' + fmtDur(liveElapsedMs()) + ' — tap to go back in';
+  } else {
+    text.textContent = 'Live · ' + fmtDur(liveElapsedMs()) + ' — waiting on you';
+  }
+  updateUnheardPill();
+}
+function liveQueueDepth() {
+  if (!live) return 0;
+  return live.queue.length + (live.inFlight ? 1 : 0);
+}
+function updateLiveControls() {
+  var btn = $('liveBtn');
+  if (btn) {
+    btn.hidden = !!live;
+    var noteBusy = !!((recorder && recorder.state === 'recording') ||
+      currentTake || recoveredDraft);
+    btn.disabled = noteBusy || !!(live && live.creating);
+  }
+  var mic = $('micBtn');
+  if (mic) mic.disabled = !!live;
+}
+
+// ---------------------------------------------------------- captions
+function liveCaptionAside(text) {
+  if (!live || live.captionsEnabled === false) return;
+  var wrap = $('liveCaptions');
+  if (!wrap) return;
+  var d = document.createElement('div');
+  d.className = 'cap-aside';
+  d.textContent = text;
+  wrap.appendChild(d);
+  liveScrollCaptions();
+}
+function liveScrollCaptions() {
+  var wrap = $('liveCaptionsWrap');
+  if (!wrap) return;
+  var nearBottom = wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 60;
+  if (nearBottom) wrap.scrollTop = wrap.scrollHeight;
+}
+function renderLiveCaptions(caps) {
+  var wrap = $('liveCaptions');
+  if (!wrap || !live) return;
+  caps.forEach(function (c) {
+    if (typeof c.phraseEndSecs === 'number' && live.talkStartedAt) {
+      var lag = (Date.now() - (live.talkStartedAt + c.phraseEndSecs * 1000)) / 1000;
+      if (lag > 0 && lag < 120) live.captionLags.push(Math.round(lag * 10) / 10);
+    }
+    var d = document.createElement('div');
+    d.className = 'cap';
+    d.textContent = c.text;
+    wrap.appendChild(d);
+    if (typeof c.index === 'number') live.captionSince = c.index;
+  });
+  var phrases = wrap.querySelectorAll('.cap');
+  phrases.forEach(function (el, i) {
+    el.className = 'cap' + (i === phrases.length - 1 ? ' latest'
+      : i === phrases.length - 2 ? ' prev' : '');
+  });
+  liveScrollCaptions();
+}
+async function pollLiveCaptions() {
+  if (!live || live.dead || live.closing) return;
+  if (live.captionsEnabled === false) return;
+  try {
+    var res = await liveApi('GET',
+      '/api/live/sessions/' + live.sessionId + '/captions?since=' + live.captionSince);
+    if (!res.ok) return;
+    var data = await res.json();
+    if (data.captions && data.captions.length) renderLiveCaptions(data.captions);
+  } catch (e) { /* captions lag; the next poll retries */ }
+}
+
+// ---------------------------------------------------------- the queue (§3.2)
+function liveEnqueue(blob) {
+  var item = { seq: live.nextSeq++, blob: blob, tries: 0, firstFailAt: 0 };
+  live.queue.push(item);
+  live.sent++;
+  liveMarkerSave();
+  pumpLiveQueue();
+  updateBehind();
+}
+function updateBehind() {
+  if (!live || live.dead) return;
+  var depth = liveQueueDepth();
+  if (depth > 30) {
+    // §3.2: a minute of unsent audio in phone memory is a worse
+    // record than an honestly partial note.
+    stopLiveRecorder();
+    closeLiveSession('explicit');
+    return;
+  }
+  // A-5 hysteresis: the face appears past 5 unsent, clears at 2.
+  if (!live.behind && depth > 5) {
+    live.behind = true;
+    liveCaptionAside('Sending is behind — captions will catch up. Keep talking.');
+  } else if (live.behind && depth <= 2) {
+    live.behind = false;
+    liveCaptionAside('— caught up —');
+  }
+  renderLiveBand();
+  renderLiveBar();
+}
+async function pumpLiveQueue() {
+  if (!live || live.inFlight || !live.queue.length) return;
+  var item = live.queue[0];
+  live.inFlight = true;
+  var t0 = performance.now();
+  try {
+    var res = await liveApi('POST',
+      '/api/live/sessions/' + live.sessionId + '/chunks/' + item.seq,
+      item.blob, item.blob.type || 'application/octet-stream');
+    if (res.status >= 400 && res.status < 500) {
+      // §14.1(1): any 4xx is terminal — the session is dead.
+      live.inFlight = false;
+      declareLiveDead();
+      return;
+    }
+    if (!res.ok) throw new Error('chunk ' + res.status);
+    live.rtts.push(Math.round(performance.now() - t0));
+    live.acked++;
+    live.queue.shift();
+    noteLiveSuccess();
+  } catch (e) {
+    item.tries++;
+    live.failed++;
+    if (!item.firstFailAt) item.firstFailAt = Date.now();
+    noteLiveFailure();
+    if (Date.now() - item.firstFailAt >= 30000 && live.streaming) {
+      // §14.1(2): failed chunk POSTs spanning ~30s — the session is
+      // declared over, never silently drained into a dead network.
+      live.inFlight = false;
+      declareLiveDead();
+      return;
+    }
+    if (item.tries > 3) {
+      // Skipped, never renumbered — the hole is declared at close
+      // by finalSeq and provenance records it as the gap it is.
+      live.skipped++;
+      live.queue.shift();
+    } else {
+      await liveSleep(item.tries === 1 ? 500 : 1500);
+    }
+  }
+  live.inFlight = false;
+  updateBehind();
+  pumpLiveQueue();
+}
+function noteLiveSuccess() {
+  if (!live) return;
+  live.pollFails = 0;
+  if (live.outageSince) {
+    var outSecs = Math.round((Date.now() - live.outageSince) / 1000);
+    live.outageSince = 0;
+    live.outageAsideShown = false;
+    liveCaptionAside('— back · ' + fmtDur(outSecs * 1000) + ' out —');
+  }
+  renderLiveBand();
+  renderLiveBar();
+}
+function noteLiveFailure() {
+  if (!live) return;
+  if (!live.outageSince) live.outageSince = Date.now();
+  renderLiveBand();
+  renderLiveBar();
+}
+
+// ---------------------------------------------------------- session lifecycle
+async function openLive() {
+  if (live) { showLivePanel(); return; }
+  if (!settings.baseUrl) {
+    setRecStatus('Add the backend address in Settings first', false);
+    return;
+  }
+  live = {
+    sessionId: null, noteId: null, created: false, creating: true,
+    captionsEnabled: null, streaming: false, dead: false, closing: false,
+    recorder: null, mimeType: pickMime(), nextSeq: 0, queue: [],
+    inFlight: false, sent: 0, acked: 0, failed: 0, skipped: 0,
+    rtts: [], captionLags: [], captionSince: -1, startedAt: Date.now(),
+    talkStartedAt: 0, behind: false, outageSince: 0,
+    outageAsideShown: false, pollFails: 0, stopResolve: null
+  };
+  $('liveBackBtn').innerHTML = '&#8249; Back';
+  showLivePanel();
+  renderLiveBand();
+  updateLiveControls();
+  try {
+    var res = await liveApi('POST', '/api/live/sessions',
+      JSON.stringify({ mimeType: live.mimeType }), 'application/json');
+    if (!res.ok) throw new Error('backend ' + res.status);
+    var data = await res.json();
+    live.sessionId = data.sessionId;
+    live.noteId = data.noteId;
+    live.created = true;
+    live.creating = false;
+    // §15 (E-069): captionsEnabled is read from the CREATE response
+    // and the A-7 face is set now, at Ready, before Talk. The poll
+    // never sets or changes this face.
+    live.captionsEnabled = data.captionsEnabled;
+    if (data.captionsEnabled === false) {
+      $('liveCapLabel').textContent = 'NO LIVE CAPTIONS THIS SESSION';
+      $('liveCapNotice').hidden = false;
+    }
+    if (live.noteId != null) seenPending.add(live.noteId);
+    liveMarkerSave();
+    renderLiveBand();
+  } catch (e) {
+    live.creating = false;
+    setLiveBand('ready', 'Could not start the live session — check the connection, then go back and try again');
+    $('talkBtn').disabled = true;
+    $('endBtn').textContent = 'Back';
+  }
+  updateLiveControls();
+}
+function showLivePanel() {
+  livePanelOpen = true;
+  $('livePanel').hidden = false;
+  renderLiveBar();
+  updateUnheardPill();
+}
+function hideLivePanel() {
+  livePanelOpen = false;
+  $('livePanel').hidden = true;
+  if (live && !live.dead) {
+    // L-3: while the bar is up, the composer says where the session is.
+    setRecStatus('Live session in progress — tap the bar above to go back in', false);
+  }
+  renderLiveBar();
+  updateUnheardPill();
+}
+async function startLiveTalk() {
+  if (!live || !live.created || live.streaming || live.dead || live.closing) return;
+  try {
+    await ensureStream();
+  } catch (e) {
+    setLiveBand('ready', 'Microphone unavailable: ' + e.message);
+    return;
+  }
+  var rec;
+  try {
+    rec = live.mimeType ? new MediaRecorder(stream, { mimeType: live.mimeType })
+      : new MediaRecorder(stream);
+  } catch (e) {
+    setLiveBand('ready', 'Recorder could not start: ' + e.message);
+    return;
+  }
+  live.recorder = rec;
+  live.streaming = true;
+  live.talkStartedAt = Date.now();
+  rec.ondataavailable = function (ev) {
+    if (ev.data && ev.data.size && live) liveEnqueue(ev.data);
+  };
+  rec.onstop = function () {
+    if (live && live.stopResolve) { var r = live.stopResolve; live.stopResolve = null; r(); }
+  };
+  rec.onerror = function () { declareLiveDead(); };
+  try {
+    var track = stream.getAudioTracks()[0];
+    if (track) track.addEventListener('ended', function () { declareLiveDead(); });
+  } catch (e) { /* the poll bound still fences the session */ }
+  rec.start(1000);
+  $('liveBackBtn').innerHTML = '&#8249; Thread';
+  playRecStartBlip();
+  startLiveMeter();
+  acquireWakeLock();
+  var tb = $('talkBtn');
+  tb.textContent = '■ Stop — hand over';
+  tb.classList.add('talking');
+  $('endBtn').textContent = 'End session';
+  renderLiveBand();
+  renderLiveBar();
+}
+function stopLiveRecorder() {
+  if (live && live.recorder && live.recorder.state === 'recording') {
+    try { live.recorder.stop(); } catch (e) { /* already stopped */ }
+  }
+}
+// The ONE client close function (§3.4), used by every explicit-close
+// path. finalSeq is captured only after the recorder's stop has
+// fully settled (§14.5): the final dataavailable has been assigned
+// a sequence and queued before "highest assigned" is read.
+async function closeLiveSession(source) {
+  if (!live || live.closing || !live.created) return;
+  live.closing = true;
+  renderLiveBand();
+  $('talkBtn').disabled = true;
+  if (live.recorder && live.recorder.state === 'recording') {
+    await new Promise(function (resolve) {
+      live.stopResolve = resolve;
+      try { live.recorder.stop(); } catch (e) { resolve(); }
+      setTimeout(resolve, 3000);
+    });
+  }
+  live.streaming = false;
+  stopLiveMeter();
+  stopLevelMeter();
+  releaseWakeLock();
+  playRecStopBlip();
+  var deadline = Date.now() + 5000;
+  while ((live.queue.length || live.inFlight) && Date.now() < deadline) {
+    await liveSleep(150);
+  }
+  var finalSeq = Math.max(live.nextSeq - 1, 0);
+  var stats = {
+    chunkRtts: live.rtts, chunksSent: live.sent, chunksAcked: live.acked,
+    chunksFailed: live.failed, chunksSkipped: live.skipped,
+    captionLags: live.captionLags, closeSource: source,
+    closeAttempts: 1, finalSeq: finalSeq
+  };
+  var confirmed = false;
+  try {
+    var res = await liveApi('POST',
+      '/api/live/sessions/' + live.sessionId + '/close',
+      JSON.stringify({ finalSeq: finalSeq, clientStats: stats }),
+      'application/json');
+    // §14.3(2): a 409 means the close already landed — success.
+    if (res.ok || res.status === 409) confirmed = true;
+  } catch (e) { /* unconfirmed — the marker survives (§14.3(3)) */ }
+  var noteId = live.noteId;
+  if (confirmed) {
+    liveMarkerClear();
+    live = null;
+    hideLivePanel();
+    updateLiveControls();
+    setRecStatus('Tap the mic, talk, tap again to stop', false);
+    await fetchNotes();
+    var entry = noteEls.get(noteId);
+    if (entry && entry.root.scrollIntoView) {
+      entry.root.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  } else {
+    live = null;
+    hideLivePanel();
+    updateLiveControls();
+    checkLiveRecovery();
+  }
+}
+// §14.1: the session is declared dead while the page lives. The
+// recorder stops, the live UI tears down to A-6's face, the loss is
+// shown in words, and no live indicator remains.
+function declareLiveDead() {
+  if (!live || live.dead) return;
+  live.dead = true;
+  live.deadElapsed = fmtDur(liveElapsedMs());
+  stopLiveRecorder();
+  live.streaming = false;
+  stopLiveMeter();
+  stopLevelMeter();
+  releaseWakeLock();
+  $('liveClock').textContent = live.deadElapsed;
+  setLiveBand('dead', 'Session ended — not recording');
+  var meter = $('liveMeter');
+  if (meter) { meter.classList.remove('show'); meter.innerHTML = ''; }
+  $('liveCaptionsWrap').hidden = true;
+  $('liveDeadBlock').hidden = false;
+  $('liveDeck').hidden = true;
+  $('deadDeck').hidden = false;
+  // The teardown runs the single close function; if it cannot be
+  // confirmed, the marker survives and the recovery offer follows
+  // (§14.3(3), A-6.3). A-6's face promises nothing about it.
+  var closing = live;
+  (async function () {
+    var finalSeq = Math.max(closing.nextSeq - 1, 0);
+    try {
+      var res = await liveApi('POST',
+        '/api/live/sessions/' + closing.sessionId + '/close',
+        JSON.stringify({ finalSeq: finalSeq, clientStats: {
+          closeSource: 'explicit', closeAttempts: 1, finalSeq: finalSeq,
+          chunksSent: closing.sent, chunksAcked: closing.acked,
+          chunksFailed: closing.failed, chunksSkipped: closing.skipped
+        } }), 'application/json');
+      if (res.ok || res.status === 409) liveMarkerClear();
+    } catch (e) { /* marker survives */ }
+  })();
+  renderLiveBar();
+}
+// ---------------------------------------------------------- live meter
+// S-5's tap, second surface: the live screen's meter is driven by
+// the same AnalyserNode the note recorder uses — real levels or
+// nothing, on the session's own stream.
+var liveMeterNodes = null, liveMeterRAF = 0;
+function startLiveMeter() {
+  var m = $('liveMeter');
+  if (!m) return;
+  if (!liveMeterNodes) {
+    liveMeterNodes = [];
+    for (var i = 0; i < 42; i++) {
+      var s = document.createElement('span');
+      m.appendChild(s);
+      liveMeterNodes.push(s);
+    }
+  }
+  startLevelMeter();   // builds meterTap on the shared stream
+  if (!meterTap) { m.classList.remove('show'); return; }
+  m.classList.add('show');
+  var loop = function () {
+    if (!meterTap || !liveMeterNodes) return;
+    var hist = meterHist || [];
+    for (var j = 0; j < liveMeterNodes.length; j++) {
+      var val = hist[hist.length - liveMeterNodes.length + j] || 0;
+      liveMeterNodes[j].style.height =
+        Math.max(2, Math.min(28, 2 + val * 110)) + 'px';
+    }
+    liveMeterRAF = requestAnimationFrame(loop);
+  };
+  loop();
+}
+function stopLiveMeter() {
+  if (liveMeterRAF) cancelAnimationFrame(liveMeterRAF);
+  liveMeterRAF = 0;
+  var m = $('liveMeter');
+  if (m) m.classList.remove('show');
+}
+// ---------------------------------------------------------- polls + tick
+async function pollLiveSession() {
+  if (!live || live.dead || live.closing || !live.created) return;
+  try {
+    var res = await liveApi('GET', '/api/live/sessions/' + live.sessionId);
+    if (!res.ok) throw new Error('poll ' + res.status);
+    var data = await res.json();
+    noteLiveSuccess();
+    if (data.session && data.session.state === 'closed') {
+      // Closed by the server (cap, or the reaper): the note is
+      // already assembling server-side. Tear down and land.
+      var noteId = live.noteId;
+      stopLiveRecorder();
+      live.streaming = false;
+      stopLiveMeter();
+      stopLevelMeter();
+      releaseWakeLock();
+      liveMarkerClear();
+      live = null;
+      hideLivePanel();
+      updateLiveControls();
+      await fetchNotes();
+      var entry = noteEls.get(noteId);
+      if (entry && entry.root.scrollIntoView) {
+        entry.root.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  } catch (e) {
+    if (!live) return;
+    live.pollFails++;
+    noteLiveFailure();
+    // §14.1(2): failed polls spanning the ~30s bound (5s poll × 6).
+    if (live.pollFails >= 6 && live.streaming) declareLiveDead();
+  }
+}
+setInterval(function () {
+  if (!live) return;
+  renderLiveBand();
+  renderLiveBar();
+  if (live.outageSince && !live.outageAsideShown &&
+      Date.now() - live.outageSince >= 5000) {
+    live.outageAsideShown = true;
+    liveCaptionAside("Still recording — captions will catch up when the connection's back.");
+  }
+}, 1000);
+setInterval(function () { pollLiveCaptions(); }, 1000);
+setInterval(function () { pollLiveSession(); }, 5000);
+
+// ---------------------------------------------------------- recovery (§4, §14.3, A-1.3/A-8)
+// The marker clears ONLY on a confirmed close or a confirmed reaped
+// state. Dismissing the offer clears the offer only; an unconfirmed
+// marker re-offers on the next load, in A-8's second wording, and
+// the third appearance is the second verbatim.
+async function checkLiveRecovery() {
+  var bar = $('recoveryBar');
+  if (!bar) return;
+  var marker = liveMarkerLoad();
+  if (!marker || live) { bar.hidden = true; return; }
+  var seen = loadJson(LS_LIVE_SEEN, {});
+  var presentations = seen[marker.sessionId] || 0;
+  var confirmedReaped = false;
+  var stillOpen = false;
+  try {
+    var res = await liveApi('GET', '/api/live/sessions/' + marker.sessionId);
+    if (res.ok) {
+      var data = await res.json();
+      if (data.session && data.session.state === 'closed') {
+        confirmedReaped = true;
+      } else if (data.session) {
+        stillOpen = true;
+      }
+    } else if (res.status === 404) {
+      confirmedReaped = true;
+    }
+  } catch (e) { /* unconfirmed — the offer still shows */ }
+  if (confirmedReaped) liveMarkerClear();
+  seen[marker.sessionId] = presentations + 1;
+  saveJson(LS_LIVE_SEEN, seen);
+  recoveryCtx = {
+    marker: marker,
+    action: stillOpen ? 'close' : 'goto',
+    noteId: marker.noteId
+  };
+  var text = bar.querySelector('.rb-text');
+  if (stillOpen) {
+    text.textContent = 'A live session was cut off — tap to close it into a note';
+  } else if (presentations >= 1) {
+    text.textContent = 'Still here — the cut-off note is in the thread';
+  } else {
+    text.textContent = "A live session was cut off — what's saved is in the thread as a partial note";
+  }
+  bar.hidden = false;
+  updateUnheardPill();
+}
+async function recoveryTap() {
+  var bar = $('recoveryBar');
+  if (!recoveryCtx) { bar.hidden = true; return; }
+  if (recoveryCtx.action === 'close') {
+    var marker = recoveryCtx.marker;
+    var finalSeq = Math.max(marker.lastSeq || 0, 0);
+    try {
+      var res = await liveApi('POST',
+        '/api/live/sessions/' + marker.sessionId + '/close',
+        JSON.stringify({ finalSeq: finalSeq, clientStats: {
+          closeSource: 'recovery', closeAttempts: 1, finalSeq: finalSeq
+        } }), 'application/json');
+      if (res.ok || res.status === 409) {
+        liveMarkerClear();
+        bar.hidden = true;
+        recoveryCtx = null;
+        await fetchNotes();
+        return;
+      }
+    } catch (e) { /* still unconfirmed — the offer stays */ }
+    return;
+  }
+  // 'goto': the note exists; the tap retires the offer.
+  var entry = noteEls.get(recoveryCtx.noteId);
+  if (entry && entry.root.scrollIntoView) {
+    entry.root.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  bar.hidden = true;
+  recoveryCtx = null;
+}
+
 // ---------------------------------------------------------------- chrome: conn, diag, settings
 function renderConn() {
   var el = $('connState');
@@ -1503,14 +2304,74 @@ $('imgOverlay').addEventListener('click', function (ev) {
   }
   showRecoveredIfAny();
   fetchNotes();
+  checkLiveRecovery();
   setInterval(function () {
     if (!document.hidden) fetchNotes();
   }, 5000);
   setInterval(tickSteps, 1000);
+  setInterval(updateLiveControls, 1000);
   var threadEl = $('thread');
   if (threadEl) threadEl.addEventListener('scroll', updateUnheardPill);
-  var pill = $('unheardPill');
-  if (pill) pill.addEventListener('click', jumpToUnheard);
+  // Build 8 (D-1): the pill is a shell — its two buttons wire apart.
+  var pillMain = document.querySelector('#unheardPill .pill-main');
+  if (pillMain) pillMain.addEventListener('click', jumpToUnheard);
+  var pillX = document.querySelector('#unheardPill .pill-x');
+  if (pillX) pillX.addEventListener('click', function () {
+    dismissHeard(unheardReplies().map(function (n) { return n.id; }));
+  });
+  // Build 8: live controls (L-1, L-3, L-6, A-6, A-8).
+  var liveBtn = $('liveBtn');
+  if (liveBtn) liveBtn.addEventListener('click', function () {
+    unlockAudio();
+    openLive();
+  });
+  var talkBtn = $('talkBtn');
+  if (talkBtn) talkBtn.addEventListener('click', function () {
+    unlockAudio();
+    if (!live) return;
+    if (live.streaming) closeLiveSession('explicit');
+    else startLiveTalk();
+  });
+  var endBtn = $('endBtn');
+  if (endBtn) endBtn.addEventListener('click', function () {
+    if (!live) { hideLivePanel(); return; }
+    if (!live.created) {
+      // Create never landed: nothing exists server-side to close.
+      live = null;
+      hideLivePanel();
+      updateLiveControls();
+      return;
+    }
+    closeLiveSession('explicit');
+  });
+  var liveBack = $('liveBackBtn');
+  if (liveBack) liveBack.addEventListener('click', function () {
+    if (live && live.dead) live.deadDismissed = true;
+    hideLivePanel();
+  });
+  var deadBack = $('deadBack');
+  if (deadBack) deadBack.addEventListener('click', function () {
+    if (live) live.deadDismissed = true;
+    hideLivePanel();
+  });
+  var liveBar = $('liveBar');
+  if (liveBar) liveBar.addEventListener('click', function () {
+    if (live && live.dead) live.deadDismissed = false;
+    showLivePanel();
+  });
+  var lbStop = document.querySelector('#liveBar .lb-stop');
+  if (lbStop) lbStop.addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    closeLiveSession('explicit');
+  });
+  var recBar = $('recoveryBar');
+  if (recBar) recBar.addEventListener('click', function () { recoveryTap(); });
+  var recX = document.querySelector('#recoveryBar .rb-x');
+  if (recX) recX.addEventListener('click', function (ev) {
+    // A-8.1: dismissing clears the offer only — never the marker.
+    ev.stopPropagation();
+    recBar.hidden = true;
+  });
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden) {
       fetchNotes();

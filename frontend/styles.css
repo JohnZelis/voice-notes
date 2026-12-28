@@ -17,12 +17,24 @@ body {
   margin: 0; background: var(--bg); color: var(--text);
   font: 16px/1.45 -apple-system, system-ui, sans-serif;
   display: flex; flex-direction: column;
+  /* Build 8 (John's home-screen screenshot, Dec 27): in the
+     standalone context, height:100% resolves against a layout
+     viewport TALLER than the visible one — the column overflows,
+     the thread clips under the topbar, and the overflow hangs
+     below the composer as a dead band. 100dvh tracks the real
+     visible height; the 100% above stays as the fallback. */
+  height: 100dvh;
 }
 #topbar {
   display: flex; align-items: center; gap: 12px;
-  /* Art Desk F-5: safe-area headroom for the home-screen copy. */
-  padding: calc(10px + env(safe-area-inset-top)) 14px 10px; background: var(--panel);
+  /* Art Desk F-5 safe-area headroom, corrected by H-1 (Dec 27
+     standalone-layout filing): +4px above the row, +2px below, and
+     a soft shadow so thread content passing under the bar reads as
+     passing UNDER something (bubble and panel grounds are near-
+     identical; the seam needs depth). */
+  padding: calc(14px + env(safe-area-inset-top)) 14px 12px; background: var(--panel);
   border-bottom: 1px solid #3a362f; position: sticky; top: 0; z-index: 5;
+  box-shadow: 0 6px 14px rgba(0,0,0,.35);
 }
 #topbar .title { font-weight: 650; font-size: 18px; }
 #topbar .conn { color: var(--muted); font-size: 13px; flex: 1;
@@ -38,9 +50,27 @@ button { font: inherit; }
   background: #4a3a20; color: #ffd9a0; padding: 10px 14px; font-size: 14px;
 }
 #thread {
-  flex: 1; overflow-y: auto; padding: 14px 12px 8px;
+  flex: 1; overflow-y: auto; padding: 16px 12px 8px;
+  scroll-padding-top: 16px;
   display: flex; flex-direction: column; gap: 10px;
   max-width: 760px; width: 100%; margin: 0 auto;
+}
+/* H-3: while the unheard pill is shown, the thread makes room for
+   it — 44px pill + 12px above the composer + 12px clear of the
+   pill — so at the scroll's end stop the last bubble sits 12px
+   above the pill instead of 46px under it. Toggled by
+   updateUnheardPill, applied before the stick-to-bottom scroll. */
+#thread.pill-shown { padding-bottom: 68px; }
+/* H-1: the seam fade — a height-0 sibling immediately before
+   #thread; over the thread's top 18px, scrolled content dissolves
+   from the panel ground to clear instead of being sliced at full
+   opacity under the topbar. At scroll-top the first bubble's
+   glyphs sit at thread top +25px, below the fade's reach, so
+   nothing real ever fades at rest. */
+#threadFade { position: relative; height: 0; z-index: 4; pointer-events: none; }
+#threadFade::before {
+  content: ""; position: absolute; top: 0; left: 0; right: 0; height: 18px;
+  background: linear-gradient(var(--panel), rgba(38,35,32,0));
 }
 .note { display: flex; flex-direction: column; max-width: 86%; }
 /* Art Desk F-2: buildNoteEl wraps each note in a plain div, so
@@ -244,16 +274,30 @@ button { font: inherit; }
   color: var(--accent); font-size: 14.5px; cursor: pointer;
 }
 /* B-3: the unheard pill — floats above the composer, bottom-right,
-   quiet until it's needed. */
+   quiet until it's needed. Build 8 (Art Desk D-1): the pill is a
+   shell holding two buttons — the jump segment and its own 44px
+   dismiss cell; a button cannot contain a button. Its bottom is
+   set from the composer's height + 12px by the client (L-3 as
+   amended by H-3), with this static fallback for the bare
+   composer. */
 #unheardPill {
   position: fixed; right: 14px; z-index: 6;
-  bottom: calc(104px + env(safe-area-inset-bottom));
-  background: var(--accent); color: #241a10; border: none;
-  border-radius: 999px; padding: 9px 16px; font-size: 14.5px;
-  font-weight: 600; cursor: pointer;
-  box-shadow: 0 4px 14px rgba(0,0,0,.45);
+  bottom: calc(106px + env(safe-area-inset-bottom));
+  display: flex; align-items: stretch; height: 44px;
+  background: var(--accent); border-radius: 999px;
+  box-shadow: 0 4px 14px rgba(0,0,0,.45); overflow: hidden;
 }
 #unheardPill[hidden] { display: none; }
+#unheardPill .pill-main {
+  border: none; background: none; color: #241a10; cursor: pointer;
+  padding: 0 6px 0 16px; font-size: 14.5px; font-weight: 600;
+  white-space: nowrap;
+}
+#unheardPill .pill-x {
+  flex: none; width: 44px; border: none; background: none;
+  cursor: pointer; color: #241a10; font-size: 16px;
+  border-left: 1px solid rgba(36,26,16,.35);
+}
 /* S-3: the ticking steps line reads in tabular numerals. */
 .steps { font-variant-numeric: tabular-nums; }
 /* S-4: the diagnostics line's new home, at the foot of Settings. */
@@ -268,3 +312,123 @@ button { font: inherit; }
 }
 .pushrow .pushtext { flex: 1; min-width: 0; }
 .pushstate { color: var(--muted); font-size: 13.5px; margin-top: 3px; line-height: 1.4; }
+
+/* ------------------------------------------------------- Build 8 — live mode + dismiss */
+/* Art Desk live filing (L-1…L-9, D-1…D-4) as amended by Addendum 1
+   (A-1…A-4) and Addendum 2 (A-5…A-8). Values are the filings' own. */
+#recordRow .col { flex: 1; min-width: 0; }
+#liveBtn {
+  flex: none; height: 44px; padding: 0 16px; border-radius: 999px;
+  background: none; border: 1px solid var(--accent); color: var(--accent);
+  font-size: 15px; font-weight: 600; cursor: pointer;
+  display: flex; align-items: center; gap: 8px;
+}
+#liveBtn .livedot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+#liveBtn:disabled { opacity: .45; }
+#liveBtn[hidden] { display: none; }
+@media (max-width: 360px) {
+  #recordRow { flex-wrap: wrap; }
+  #recordRow .col { flex-basis: 100%; order: 3; margin-top: 2px; }
+  #liveBtn { padding: 0 12px; }
+}
+/* L-3: the minimized live bar + A-1.3/A-8's recovery bar share the slot. */
+#liveBar, #recoveryBar {
+  display: flex; align-items: center; gap: 10px;
+  max-width: 760px; margin: 0 auto 10px; min-height: 44px;
+  border-radius: 999px; padding: 0 6px 0 16px; cursor: pointer;
+}
+#liveBar {
+  background: #33302a; border: 1px solid var(--accent);
+}
+#liveBar[hidden], #recoveryBar[hidden] { display: none; }
+#liveBar .lb-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); flex: none; animation: pulse 1.2s ease-in-out infinite; }
+#liveBar .lb-text { flex: 1; min-width: 0; font-size: 14.5px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#liveBar .lb-stop { flex: none; width: 44px; height: 44px; border-radius: 50%; border: none; background: rgba(255,255,255,.10); color: var(--danger); font-size: 14px; cursor: pointer; }
+#liveBar.out { border-color: var(--danger); }
+#liveBar.out .lb-dot { background: var(--danger); }
+#liveBar.dead { background: var(--panel); border-color: #4a453c; cursor: pointer; }
+#liveBar.dead .lb-dot { background: var(--muted); animation: none; }
+#liveBar.dead .lb-text { color: var(--muted); }
+#liveBar.dead .lb-stop { display: none; }
+#recoveryBar { background: var(--panel); border: 1px solid #4a453c; }
+#recoveryBar .rb-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); flex: none; }
+#recoveryBar .rb-text { flex: 1; min-width: 0; font-size: 14.5px; line-height: 1.3; }
+#recoveryBar .rb-x {
+  flex: none; width: 44px; height: 44px; align-self: center; border: none; background: none;
+  cursor: pointer; color: var(--muted); font-size: 16px;
+  border-left: 1px solid rgba(179,170,154,.35);
+}
+/* L-4: the live screen. */
+#livePanel {
+  position: fixed; inset: 0; z-index: 15; background: var(--bg);
+  display: flex; flex-direction: column;
+  padding: calc(10px + env(safe-area-inset-top)) 14px calc(12px + env(safe-area-inset-bottom));
+}
+#livePanel[hidden] { display: none; }
+.live-head { display: flex; align-items: center; min-height: 44px; gap: 8px; max-width: 760px; width: 100%; margin: 0 auto; }
+.live-head .ghost { flex: none; }
+.live-title { flex: 1; text-align: center; font-size: 17px; font-weight: 650; }
+.live-clock { flex: none; min-width: 86px; text-align: right; color: var(--muted); font-size: 14.5px; font-variant-numeric: tabular-nums; }
+.live-clock .cap { color: var(--accent); }
+.live-band {
+  display: flex; align-items: center; gap: 9px; min-height: 38px;
+  margin: 8px auto 0; padding: 6px 14px; border-radius: 14px;
+  background: #24211d; font-size: 14.5px; font-weight: 600;
+  max-width: 760px; width: 100%;
+}
+.live-band .band-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); flex: none; animation: pulse 1.2s ease-in-out infinite; }
+.live-band.out { background: #3a2320; color: var(--danger); }
+.live-band.out .band-dot { background: var(--danger); }
+.live-band.ready .band-dot { background: var(--muted); animation: none; }
+.live-band.steady .band-dot { animation: none; }
+.live-band.behind { box-shadow: inset 0 0 0 1px var(--accent); }
+.live-band.behind .band-num { font-variant-numeric: tabular-nums; }
+.live-band.dead { background: #24211d; color: var(--muted); }
+/* L-4(3): S-5's meter, 28px tall, centered on the live stage. */
+#liveMeter {
+  display: none; align-items: flex-end; justify-content: center;
+  gap: 2px; height: 28px; margin: 10px auto 0; max-width: 760px; width: 100%;
+}
+#liveMeter.show { display: flex; }
+#liveMeter span { width: 3px; background: var(--accent); border-radius: 1px; min-height: 2px; }
+/* L-5: captions — naked on the ground, never a bubble. */
+#liveCaptionsWrap { flex: 1; overflow-y: auto; max-width: 760px; width: 100%; margin: 12px auto 0; min-height: 0; }
+.cap-label { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin-bottom: 10px; }
+.cap-notice { font-size: 15.5px; line-height: 1.55; color: var(--muted); }
+#liveCaptions .cap { font-size: 17px; line-height: 1.5; margin-bottom: 8px; color: #8f8778; }
+#liveCaptions .cap.prev { color: #cdc5b6; }
+#liveCaptions .cap.latest { color: var(--text); }
+#liveCaptions .cap-aside { font-size: 13.5px; color: var(--muted); font-style: italic; margin-bottom: 8px; }
+/* A-6.2: the dead statement block. */
+#liveDeadBlock { flex: 1; max-width: 760px; width: 100%; margin: 18px auto 0; }
+#liveDeadBlock[hidden] { display: none; }
+.dead-head { font-size: 19px; font-weight: 650; margin-bottom: 10px; }
+.dead-body { font-size: 15.5px; line-height: 1.55; margin: 0 0 10px; }
+/* L-6: the deck. */
+.live-deck { display: flex; align-items: stretch; gap: 10px; max-width: 760px; width: 100%; margin: 12px auto 0; }
+.live-deck[hidden] { display: none; }
+#endBtn {
+  flex: none; height: 64px; padding: 0 18px; border-radius: 999px;
+  background: none; border: 1px solid #4a453c; color: var(--text); font-size: 15px; cursor: pointer;
+}
+#talkBtn {
+  flex: 1; height: 64px; border: none; border-radius: 999px;
+  background: #b3543f; color: var(--text); font-size: 17px; font-weight: 650; cursor: pointer;
+}
+#talkBtn.talking { background: #d43a2a; }
+#talkBtn:disabled { opacity: .45; }
+#deadBack {
+  flex: 1; height: 64px; border: none; border-radius: 999px;
+  background: var(--accent); color: #241a10;
+  font-size: 17px; font-weight: 650; cursor: pointer;
+}
+/* L-9: the partial chip wears the triage chip's grammar, danger-tinted. */
+.chip.partial { color: var(--danger); border-color: #6e3a32; }
+/* D-2: the per-reply Mark heard, in the when row. */
+.when-row { display: flex; align-items: flex-start; gap: 8px; margin-top: 4px; }
+.when-row .when { margin-top: 2px; flex: 1; min-width: 0; }
+.markheard {
+  flex: none; background: none; border: none; cursor: pointer;
+  color: var(--accent); font-size: 12.5px;
+  padding: 8px 10px; margin: -6px -4px -6px 0;
+}

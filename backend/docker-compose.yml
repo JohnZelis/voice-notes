@@ -20,6 +20,13 @@ services:
       # start without one. The token lives only in the deploy host's
       # environment / .env on the host — never commit a real token here.
       VN_TOKEN: "${VN_TOKEN:?VN_TOKEN must be set at deploy time}"
+      # Build 7: the push wiring. The public key is a public value;
+      # the private key never enters this service (it lives only in
+      # voice-notes-push). VN_PUSH_ENABLED is the kill switch — unset
+      # or empty means the build stays dark (design §1.8).
+      VN_VAPID_PUBLIC_KEY: "${VN_VAPID_PUBLIC_KEY:-}"
+      VN_PUSH_URL: "${VN_PUSH_URL:-http://voice-notes-push:8767}"
+      VN_PUSH_ENABLED: "${VN_PUSH_ENABLED:-}"
     volumes:
       - voice-notes-data:/data
 
@@ -66,6 +73,28 @@ services:
       VN_TOKEN: "${VN_TOKEN:?VN_TOKEN must be set at deploy time}"
     volumes:
       - voice-notes-live-data:/live-data
+      # Build 8 (§5): the live tier's `small` model loads from the
+      # same HF cache volume the transcriber uses — it is already
+      # seeded there (Build 4's Pass 1(b) bench ran in that cache).
+      - voice-notes-hf-cache:/models
+
+  # The Web Push sender (Build 7, Dec 27, 2026): holds the VAPID
+  # private key and the stack's one crypto dependency (pywebpush). It
+  # publishes NO port — reachable only on this compose network, like
+  # the live service — and is stateless (no volume). The backend hands
+  # it send jobs under the same token fence.
+  voice-notes-push:
+    build: ./push
+    image: voice-notes-push
+    container_name: voice-notes-push
+    restart: unless-stopped
+    depends_on:
+      - voice-notes-backend
+    environment:
+      # Same token as the backend, injected from the deploy .env.
+      VN_TOKEN: "${VN_TOKEN:?VN_TOKEN must be set}"
+      VN_VAPID_PRIVATE_KEY: "${VN_VAPID_PRIVATE_KEY:?VN_VAPID_PRIVATE_KEY must be set}"
+      VN_VAPID_SUB: "${VN_VAPID_SUB:?VN_VAPID_SUB must be set}"
 
 volumes:
   voice-notes-data:
