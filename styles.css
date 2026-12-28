@@ -258,3 +258,13 @@ button { font: inherit; }
 .steps { font-variant-numeric: tabular-nums; }
 /* S-4: the diagnostics line's new home, at the foot of Settings. */
 #diagSettings { margin: 18px 0 0; max-width: none; }
+
+/* ------------------------------------------------------- Build 7 — push surfaces */
+/* The Settings row for reply alerts: a label, the live state in
+   plain words, and the one control. Quiet, findable, John's
+   initiative (§1.7). */
+.pushrow {
+  display: flex; align-items: center; gap: 12px; margin-top: 20px;
+}
+.pushrow .pushtext { flex: 1; min-width: 0; }
+.pushstate { color: var(--muted); font-size: 13.5px; margin-top: 3px; line-height: 1.4; }

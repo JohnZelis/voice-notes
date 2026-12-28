@@ -80,6 +80,11 @@ async function fetchNotes() {
     backendOk = true;
     notes = data.notes || [];
     renderThread();
+    // Build 7 (§2, writer 1): whenever the app is touched, the badge
+    // is set from the device's own count — the authority — and the
+    // heard set syncs to the backend when it has moved.
+    setBadge(unheardReplies().length);
+    syncHeard();
     clearWaitingBannerIfDone();
     checkAutoSpeak();
     maybeResumePlayback();
@@ -340,6 +345,7 @@ async function startRecording() {
   recorder.start(250);
   playRecStartBlip();
   startLevelMeter();
+  acquireWakeLock();
   $('micBtn').classList.add('recording');
   $('micBtn').innerHTML = '&#9632;';
   setRecStatus('Recording 0:00 — tap to stop & send', true);
@@ -354,6 +360,7 @@ function stopRecording() {
 function onRecordStop() {
   playRecStopBlip();
   stopLevelMeter();
+  releaseWakeLock();
   clearInterval(recTimer); recTimer = null;
   $('micBtn').classList.remove('recording');
   $('micBtn').innerHTML = '&#127908;';
@@ -375,6 +382,11 @@ async function sendTake(blob, durationMs) {
   if (!res.ok) throw new Error('send failed: backend ' + res.status);
   var data = await res.json();
   if (data.note && data.note.id != null) seenPending.add(data.note.id);
+  // Build 7 (Skeptic C4): the ask-card counter — successful sends
+  // only, from this code's first run onward.
+  sentCount++;
+  localStorage.setItem(LS_SENT, String(sentCount));
+  maybeShowPushAsk();
   return data;
 }
 $('micBtn').addEventListener('click', function () {
@@ -1026,6 +1038,9 @@ function completePlayback(noteId) {
   $('resumeSlot').innerHTML = '';
   renderDiag();
   updateUnheardPill();
+  // Build 7: a heard change moves the badge and the server sync.
+  setBadge(unheardReplies().length);
+  syncHeard();
 }
 function pickDeviceVoice() {
   var voices = (window.speechSynthesis ? speechSynthesis.getVoices() : []) || [];
@@ -1168,6 +1183,236 @@ function maybeResumePlayback() {
   attempt();
 }
 
+// ---------------------------------------------------------------- push (Build 7)
+// Web Push + the icon badge (Engineer push design §1/§2). The badge
+// is the unheard-reply count — the same set unheardReplies() counts,
+// so the icon, the pill, and the dots can never disagree. Heard truth
+// lives here on the device; the client sets the badge from its own
+// count on every contact, and syncs its heard set to the backend
+// (union-merge, and the stored set is adopted back — a fresh copy
+// inherits the thread's heard history, Skeptic C2).
+var LS_PUSH = 'vn.push';
+var LS_SENT = 'vn.sentCount';
+var LS_ASKED = 'vn.pushAsked';
+var pushState = loadJson(LS_PUSH, {});
+var sentCount = parseInt(localStorage.getItem(LS_SENT) || '0', 10) || 0;
+var lastHeardSync = '';
+function pushInstalled() {
+  return (window.matchMedia &&
+    window.matchMedia('(display-mode: standalone)').matches) ||
+    navigator.standalone === true;
+}
+function pushSupported() {
+  return pushInstalled() && 'PushManager' in window &&
+    'Notification' in window && 'serviceWorker' in navigator;
+}
+function setBadge(n) {
+  try {
+    if (!('setAppBadge' in navigator)) return;
+    if (n > 0) navigator.setAppBadge(n).catch(function () {});
+    else navigator.clearAppBadge().catch(function () {});
+  } catch (e) { /* the badge is a surface, never a blocker */ }
+}
+function heardIdsList() {
+  return Object.keys(heard).map(Number).filter(function (x) { return !isNaN(x); });
+}
+function adoptHeard(ids) {
+  if (!Array.isArray(ids)) return;
+  var changed = false;
+  ids.forEach(function (id) {
+    if (!heard[id]) { heard[id] = true; changed = true; }
+  });
+  if (changed) {
+    saveJson(LS_HEARD, heard);
+    renderThread();
+  }
+}
+async function syncHeard(force) {
+  if (!pushState.subscriptionId || !settings.baseUrl) return;
+  var ids = heardIdsList();
+  var key = ids.slice().sort(function (a, b) { return a - b; }).join(',');
+  if (!force && key === lastHeardSync) return;
+  lastHeardSync = key;
+  try {
+    var res = await fetch(apiUrl('/api/push/heard'), {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ subscriptionId: pushState.subscriptionId, heardIds: ids })
+    });
+    if (!res.ok) return;
+    var data = await res.json();
+    adoptHeard(data.heardIds);
+    if (typeof data.badge === 'number') setBadge(data.badge);
+  } catch (e) { lastHeardSync = ''; }
+}
+function urlB64ToUint8Array(b64) {
+  var pad = '='.repeat((4 - (b64.length % 4)) % 4);
+  var raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  var out = new Uint8Array(raw.length);
+  for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+async function pushRegistration() {
+  return navigator.serviceWorker.ready;
+}
+async function subscribeAndSync() {
+  var reg = await pushRegistration();
+  var keyRes = await fetch(apiUrl('/api/push/vapid-key'), { headers: apiHeaders() });
+  var keyData = await keyRes.json();
+  if (!keyData.publicKey) throw new Error('no push key served');
+  var sub = await reg.pushManager.getSubscription();
+  if (sub) {
+    var current = sub.options && sub.options.applicationServerKey;
+    var served = urlB64ToUint8Array(keyData.publicKey);
+    var match = current && current.byteLength === served.byteLength &&
+      new Uint8Array(current).every(function (v, i) { return v === served[i]; });
+    if (!match) { await sub.unsubscribe(); sub = null; }
+  }
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlB64ToUint8Array(keyData.publicKey)
+    });
+  }
+  var res = await fetch(apiUrl('/api/push/subscriptions'), {
+    method: 'POST',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ subscription: sub.toJSON(), heardIds: heardIdsList() })
+  });
+  if (!res.ok) throw new Error('subscribe failed: backend ' + res.status);
+  var data = await res.json();
+  pushState = { subscriptionId: data.subscriptionId, endpoint: sub.endpoint };
+  saveJson(LS_PUSH, pushState);
+  lastHeardSync = '';
+  adoptHeard(data.heardIds);
+  if (typeof data.badge === 'number') setBadge(data.badge);
+  syncHeard(true);
+}
+async function ensurePushSubscription() {
+  if (!pushSupported() || !settings.baseUrl) { renderPushRow(); return; }
+  if (Notification.permission !== 'granted') { renderPushRow(); return; }
+  try { await subscribeAndSync(); } catch (e) { /* next load retries */ }
+  renderPushRow();
+}
+async function enablePush() {
+  // The permission request must ride the tap itself — nothing awaits
+  // before it (§1.7).
+  if (!pushSupported()) return;
+  var perm;
+  try { perm = await Notification.requestPermission(); }
+  catch (e) { perm = Notification.permission; }
+  localStorage.setItem(LS_ASKED, '1');
+  hidePushAsk();
+  if (perm !== 'granted') { renderPushRow(); return; }
+  try { await subscribeAndSync(); } catch (e) {}
+  renderPushRow();
+}
+async function disablePush() {
+  try {
+    var reg = await pushRegistration();
+    var sub = await reg.pushManager.getSubscription();
+    var endpoint = (sub && sub.endpoint) || pushState.endpoint;
+    if (sub) await sub.unsubscribe();
+    if (endpoint && settings.baseUrl) {
+      await fetch(apiUrl('/api/push/unsubscribe'), {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ endpoint: endpoint })
+      });
+    }
+  } catch (e) { /* the row re-renders from live state either way */ }
+  pushState = {};
+  saveJson(LS_PUSH, pushState);
+  setBadge(0);
+  renderPushRow();
+}
+function renderPushRow() {
+  var stateEl = $('pushState'), btn = $('pushToggle');
+  if (!stateEl || !btn) return;
+  if (!pushInstalled()) {
+    stateEl.textContent = 'Not available in this copy — add Buzz to your ' +
+      'Home Screen (Share → Add to Home Screen), then open it from there.';
+    btn.hidden = true;
+    return;
+  }
+  if (!('PushManager' in window) || !('Notification' in window)) {
+    stateEl.textContent = 'Not available in this copy.';
+    btn.hidden = true;
+    return;
+  }
+  btn.hidden = false;
+  if (Notification.permission === 'denied') {
+    stateEl.textContent = 'Blocked — turn alerts on in iOS Settings → ' +
+      'Notifications → Buzz. The app will never ask again on its own.';
+    btn.hidden = true;
+    return;
+  }
+  if (Notification.permission === 'granted' && pushState.subscriptionId) {
+    stateEl.textContent = 'On — your phone buzzes when a reply lands, ' +
+      'and the icon counts what you haven\'t heard.';
+    btn.textContent = 'Turn off';
+    btn.onclick = disablePush;
+    return;
+  }
+  stateEl.textContent = 'Off — no buzz when a reply lands.';
+  btn.textContent = 'Turn on';
+  btn.onclick = enablePush;
+}
+// The one contextual prompt (§1.7): shown once, after the second
+// note sent from the installed copy — the moment the wait for a
+// reply is a felt thing. The counter (Skeptic C4) starts at 0 when
+// this code first runs, on every install including John's existing
+// one, so it can never fire on upgrade day. Dismissal is forever;
+// the Settings row remains the standing door.
+function maybeShowPushAsk() {
+  var slot = $('pushAskSlot');
+  if (!slot) return;
+  if (!pushSupported() || localStorage.getItem(LS_ASKED) ||
+      sentCount < 2 || Notification.permission !== 'default') {
+    slot.innerHTML = '';
+    return;
+  }
+  if (slot.firstChild) return;
+  var div = document.createElement('div');
+  div.className = 'offer';
+  div.innerHTML = '<span class="grow">Want a buzz when my reply lands? ' +
+    'Your phone can buzz and the icon will count what you haven\'t heard.</span>';
+  var yes = document.createElement('button');
+  yes.className = 'pill primary'; yes.textContent = 'Turn on reply alerts';
+  yes.addEventListener('click', enablePush);
+  var no = document.createElement('button');
+  no.className = 'pill'; no.textContent = 'Not now';
+  no.addEventListener('click', function () {
+    localStorage.setItem(LS_ASKED, '1');
+    hidePushAsk();
+  });
+  div.appendChild(yes); div.appendChild(no);
+  slot.appendChild(div);
+}
+function hidePushAsk() {
+  var slot = $('pushAskSlot');
+  if (slot) slot.innerHTML = '';
+}
+// Rider R-1 (record limb only, Skeptic C9): a screen wake lock while
+// recording, so a long take never fights the sleep timer. Acquired
+// from the mic tap's gesture, released at stop, re-acquired if the
+// page returns mid-take.
+var wakeLock = null;
+async function acquireWakeLock() {
+  try {
+    if ('wakeLock' in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', function () { wakeLock = null; });
+    }
+  } catch (e) { /* a nicety — recording never depends on it */ }
+}
+function releaseWakeLock() {
+  if (wakeLock) {
+    try { wakeLock.release(); } catch (e) {}
+    wakeLock = null;
+  }
+}
+
 // ---------------------------------------------------------------- chrome: conn, diag, settings
 function renderConn() {
   var el = $('connState');
@@ -1246,6 +1491,16 @@ $('imgOverlay').addEventListener('click', function (ev) {
   renderConn();
   renderDiag();
   updateEmptyState();
+  renderPushRow();
+  ensurePushSubscription();
+  maybeShowPushAsk();
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', function (ev) {
+      if (ev.data && ev.data.type === 'push-resubscribe') {
+        ensurePushSubscription();
+      }
+    });
+  }
   showRecoveredIfAny();
   fetchNotes();
   setInterval(function () {
@@ -1257,7 +1512,11 @@ $('imgOverlay').addEventListener('click', function (ev) {
   var pill = $('unheardPill');
   if (pill) pill.addEventListener('click', jumpToUnheard);
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden) fetchNotes();
+    if (!document.hidden) {
+      fetchNotes();
+      // R-1: a take still in progress re-acquires its wake lock.
+      if (recorder && recorder.state === 'recording') acquireWakeLock();
+    }
   });
   if ('serviceWorker' in navigator &&
       (location.protocol === 'https:' || location.hostname === '127.0.0.1' || location.hostname === 'localhost')) {
