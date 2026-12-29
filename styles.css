@@ -26,7 +26,7 @@ body {
   height: 100dvh;
 }
 #topbar {
-  display: flex; align-items: center; gap: 12px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
   /* Art Desk F-5 safe-area headroom, corrected by H-1 (Dec 27
      standalone-layout filing): +4px above the row, +2px below, and
      a soft shadow so thread content passing under the bar reads as
@@ -439,3 +439,21 @@ button { font: inherit; }
   color: var(--accent); font-size: 12.5px;
   padding: 8px 10px; margin: -6px -4px -6px 0;
 }
+/* ------------------------------------------------------- Build 9 — hand-over + activity line */
+/* L-5: Muse's in-session reply — no bubble: a 2px accent left
+   rule, 12px left padding, a small-caps CLAUDE label above the
+   line, the text in --text. Display-only, like the captions. */
+#liveCaptions .cap-reply {
+  border-left: 2px solid var(--accent); padding-left: 12px; margin-bottom: 8px;
+}
+#liveCaptions .cap-reply-label {
+  font-size: 12px; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--muted); margin-bottom: 2px;
+}
+#liveCaptions .cap-reply-text { font-size: 17px; line-height: 1.5; color: var(--text); }
+/* The real activity line: a full-width row under the header. */
+.activity-line {
+  flex-basis: 100%; font-size: 13px; color: var(--accent);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.activity-line[hidden] { display: none; }

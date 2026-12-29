@@ -26,6 +26,7 @@ var seenPending = new Set();  // ids seen waiting/working this page session
 var loadedClip = null;        // {noteId, which, url} — one clip held at a time
 var backendOk = null;         // null unknown, true/false after a fetch
 var lastHeardId = null;
+var currentActivity = null;   // Build 9: the /api/activity singleton snapshot
 
 function loadJson(key, fallback) {
   try {
@@ -110,6 +111,7 @@ async function fetchNotes() {
     // here, before renderThread renders the pill for the first time.
     seedHeardOnFirstRun();
     renderThread();
+    fetchActivity();
     // Build 7 (§2, writer 1): whenever the app is touched, the badge
     // is set from the device's own count — the authority — and the
     // heard set syncs to the backend when it has moved.
@@ -123,6 +125,49 @@ async function fetchNotes() {
   }
   renderConn();
   renderDiag();
+}
+
+// ---------------------------------------------------------- activity line (Build 9)
+// The line under the header says what Muse is doing right now —
+// real status only, never invented: a per-note step written by the
+// answering agent while that note is in flight wins; otherwise the
+// /api/activity singleton, while it is fresh (15 minutes).
+async function fetchActivity() {
+  if (!settings.baseUrl) return;
+  try {
+    var data = await apiGet('/api/activity');
+    currentActivity = {
+      activity: data.activity || null,
+      activityAt: data.activityAt || null,
+      noteId: data.noteId != null ? data.noteId : null
+    };
+    renderActivity();
+  } catch (e) { /* silent — the line just doesn't update */ }
+}
+function renderActivity() {
+  var el = $('activityLine');
+  if (!el) return;
+  var text = null;
+  // (1) the newest in-flight note carrying a step.
+  for (var i = notes.length - 1; i >= 0; i--) {
+    var n = notes[i];
+    var inFlight = n.status === 'waiting' || n.status === 'working' ||
+      (n.kind === 'live' && n.status === 'assembled');
+    if (inFlight && n.activity) { text = n.activity; break; }
+  }
+  // (2) the singleton, while fresh.
+  if (!text && currentActivity && currentActivity.activity &&
+      currentActivity.activityAt) {
+    var age = Date.now() - new Date(currentActivity.activityAt).getTime();
+    if (!isNaN(age) && age <= 15 * 60000) text = currentActivity.activity;
+  }
+  if (text) {
+    el.hidden = false;
+    el.textContent = text;
+  } else {
+    el.hidden = true;
+    el.textContent = '';
+  }
 }
 
 function clearWaitingBannerIfDone() {
@@ -1281,8 +1326,10 @@ function checkAutoSpeak() {
   // streaming, auto-speak is DEFERRED — a reply landing mid-session
   // is never played into the open recording. The id stays in
   // seenPending; the deferral releases at close, when the standing
-  // path applies as usual.
-  if (typeof live !== 'undefined' && live && live.streaming) return;
+  // path applies as usual. Build 9: the deferral also covers a
+  // handed-over turn and its in-session reply playback.
+  if (typeof live !== 'undefined' && live &&
+      (live.streaming || live.handedOver || live.turnPlaying)) return;
   notes.forEach(function (n) {
     if (n.status === 'replied' && n.reply && seenPending.has(n.id) && !heard[n.id]) {
       seenPending.delete(n.id);
@@ -1650,6 +1697,17 @@ function renderLiveBand() {
       fmtDur(Date.now() - live.outageSince));
     return;
   }
+  if (live.pendingTurnSeq != null) {
+    setLiveBand('ready', live.turnPostFailed
+      ? "That turn didn't get through — still trying…"
+      : 'Sending your turn…');
+    return;
+  }
+  if (live.handedOver) {
+    setLiveBand('steady', 'Muse is answering… ' +
+      fmtDur(Date.now() - live.awaitingSince));
+    return;
+  }
   if (live.streaming && live.behind) {
     setLiveBand('behind', "Live — I'm listening · sending is behind " +
       fmtDur(liveQueueDepth() * 1000));
@@ -1675,6 +1733,8 @@ function renderLiveBar() {
     text.textContent = 'Live · connection out… — tap to see';
   } else if (live.behind) {
     text.textContent = 'Live · ' + fmtDur(liveElapsedMs()) + ' — sending is behind';
+  } else if (live.handedOver) {
+    text.textContent = 'Live · ' + fmtDur(liveElapsedMs()) + ' — Muse is answering…';
   } else if (live.streaming) {
     text.textContent = 'Live · ' + fmtDur(liveElapsedMs()) + ' — tap to go back in';
   } else {
@@ -1856,7 +1916,11 @@ async function openLive() {
     inFlight: false, sent: 0, acked: 0, failed: 0, skipped: 0,
     rtts: [], captionLags: [], captionSince: -1, startedAt: Date.now(),
     talkStartedAt: 0, behind: false, outageSince: 0,
-    outageAsideShown: false, pollFails: 0, stopResolve: null
+    outageAsideShown: false, pollFails: 0, stopResolve: null,
+    handedOver: false, turnIndex: -1, awaitingSince: 0,
+    pendingTurnSeq: null, turnPollAt: 0, turnPollBusy: false,
+    turnPlaying: false, turnPlayedIndex: -1, turnPostBusy: false,
+    turnPostFailed: false
   };
   $('liveBackBtn').innerHTML = '&#8249; Back';
   showLivePanel();
@@ -1924,6 +1988,7 @@ async function startLiveTalk() {
   }
   live.recorder = rec;
   live.streaming = true;
+  live.handedOver = false;
   live.talkStartedAt = Date.now();
   rec.ondataavailable = function (ev) {
     if (ev.data && ev.data.size && live) liveEnqueue(ev.data);
@@ -1952,6 +2017,204 @@ function stopLiveRecorder() {
   if (live && live.recorder && live.recorder.state === 'recording') {
     try { live.recorder.stop(); } catch (e) { /* already stopped */ }
   }
+}
+// ---------------------------------------------------------- hand-over (Build 9)
+// "■ Stop — hand over" does NOT end the session: it stops the
+// recorder with the same settle discipline as close, drains the
+// chunk queue, and posts just this turn (POST …/turn {finalSeq}).
+// The session stays open; Muse's answer plays back inside it
+// (L-4/L-5/L-6), and Talk re-enables when the answer finishes.
+async function handOverLiveTurn() {
+  if (!live || live.closing || live.dead || !live.created || !live.streaming) return;
+  if (live.handedOver) return;
+  var tb = $('talkBtn');
+  tb.disabled = true;
+  tb.textContent = 'Muse is answering…';
+  tb.classList.remove('talking');
+  if (live.recorder && live.recorder.state === 'recording') {
+    await new Promise(function (resolve) {
+      live.stopResolve = resolve;
+      try { live.recorder.stop(); } catch (e) { resolve(); }
+      setTimeout(resolve, 3000);
+    });
+  }
+  if (!live || live.closing) return;
+  live.streaming = false;
+  stopLiveMeter();
+  stopLevelMeter();
+  releaseWakeLock();
+  playRecStopBlip();
+  var deadline = Date.now() + 5000;
+  while ((live.queue.length || live.inFlight) && Date.now() < deadline) {
+    await liveSleep(150);
+  }
+  if (!live || live.closing) return;
+  var finalSeq = Math.max(live.nextSeq - 1, 0);
+  live.pendingTurnSeq = finalSeq;
+  live.turnPostFailed = false;
+  renderLiveBand();
+  renderLiveBar();
+  ensureTurnPosted();
+}
+async function fetchTurnIndexBySeq(seq) {
+  if (!live || live.noteId == null) return null;
+  try {
+    var res = await liveApi('GET', '/api/notes/' + live.noteId + '/live-turns');
+    if (!res.ok) return null;
+    var data = await res.json();
+    var turns = data.turns || [];
+    for (var i = 0; i < turns.length; i++) {
+      if (turns[i].finalSeq === seq) return turns[i].turnIndex;
+    }
+  } catch (e) { /* the retry tick tries again */ }
+  return null;
+}
+async function ensureTurnPosted() {
+  if (!live || live.pendingTurnSeq == null || live.turnPostBusy) return;
+  live.turnPostBusy = true;
+  var seq = live.pendingTurnSeq;
+  try {
+    var res = await liveApi('POST',
+      '/api/live/sessions/' + live.sessionId + '/turn',
+      JSON.stringify({ finalSeq: seq }), 'application/json');
+    var data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    var idx = (data && typeof data.turnIndex === 'number') ? data.turnIndex : null;
+    if (idx == null && (res.ok || res.status === 409)) {
+      idx = await fetchTurnIndexBySeq(seq);
+    }
+    if (idx != null && (res.ok || res.status === 409)) {
+      live.turnIndex = idx;
+      live.handedOver = true;
+      live.awaitingSince = Date.now();
+      live.pendingTurnSeq = null;
+      live.turnPostFailed = false;
+    } else {
+      // The post didn't land: pendingTurnSeq stays set and the 5s
+      // session poll retries. The session audio still holds the
+      // turn, so End remains a complete close either way.
+      live.turnPostFailed = true;
+    }
+  } catch (e) {
+    live.turnPostFailed = true;
+  }
+  live.turnPostBusy = false;
+  if (live) { renderLiveBand(); renderLiveBar(); }
+}
+// L-5: Muse's spoken reply inside the session — no bubble: a 2px
+// accent left rule, a small-caps CLAUDE label, the text in --text.
+// Display-only, like the captions around it.
+function renderLiveReply(turn) {
+  if (!live || !turn.reply) return;
+  var wrap = $('liveCaptions');
+  if (!wrap) return;
+  var d = document.createElement('div');
+  d.className = 'cap-reply';
+  var label = document.createElement('div');
+  label.className = 'cap-reply-label';
+  label.textContent = 'CLAUDE';
+  var body = document.createElement('div');
+  body.className = 'cap-reply-text';
+  body.textContent = turn.reply;
+  d.appendChild(label);
+  d.appendChild(body);
+  wrap.appendChild(d);
+  liveScrollCaptions();
+}
+function speakTurnText(text) {
+  return new Promise(function (resolve) {
+    if (!window.speechSynthesis || !text) { resolve(); return; }
+    var u = new SpeechSynthesisUtterance(text);
+    var v = pickDeviceVoice();
+    if (v) u.voice = v;
+    u.rate = 1.0; u.pitch = 1.0;
+    u.onend = function () { resolve(); };
+    u.onerror = function () { resolve(); };
+    speechSynthesis.speak(u);
+  });
+}
+async function playLiveReplyAudio(turn) {
+  try {
+    var res = await fetch(apiUrl('/api/notes/' + live.noteId +
+      '/live-turns/' + turn.turnIndex + '/reply-audio'),
+      { headers: apiHeaders() });
+    if (!res.ok) return false;
+    var blob = await res.blob();
+    var url = URL.createObjectURL(blob);
+    scratchAudio.src = url;
+    var ended = new Promise(function (resolve) {
+      scratchAudio.onended = function () { resolve(true); };
+      scratchAudio.onerror = function () { resolve(false); };
+    });
+    var started = await scratchAudio.play()
+      .then(function () { return true; })
+      .catch(function () { return false; });
+    if (!started) { URL.revokeObjectURL(url); return false; }
+    var ok = await ended;
+    URL.revokeObjectURL(url);
+    return ok;
+  } catch (e) { return false; }
+}
+async function playLiveTurnReply(turn) {
+  if (!live) return;
+  live.turnPlaying = true;
+  renderLiveBand();
+  renderLiveBar();
+  try {
+    if (turn.hasReplyAudio) {
+      var played = await playLiveReplyAudio(turn);
+      if (!played && live && turn.reply) await speakTurnText(turn.reply);
+    } else if (turn.reply) {
+      await speakTurnText(turn.reply);
+    }
+  } catch (e) { /* a failed playback still finishes the turn */ }
+  if (live) live.turnPlaying = false;
+}
+function finishLiveTurn() {
+  if (!live) return;
+  live.handedOver = false;
+  live.turnPlaying = false;
+  var tb = $('talkBtn');
+  if (tb) {
+    tb.disabled = false;
+    tb.textContent = '● Talk';
+    tb.classList.remove('talking');
+  }
+  renderLiveBand();
+  renderLiveBar();
+}
+async function pollLiveTurn() {
+  if (!live || !live.handedOver || live.turnPollBusy) return;
+  if (live.dead || live.closing || live.noteId == null || live.turnIndex < 0) return;
+  live.turnPollBusy = true;
+  live.turnPollAt = Date.now();
+  try {
+    var res = await liveApi('GET', '/api/notes/' + live.noteId + '/live-turns');
+    if (res.ok) {
+      var data = await res.json();
+      var turns = data.turns || [];
+      var turn = null;
+      for (var i = 0; i < turns.length; i++) {
+        if (turns[i].turnIndex === live.turnIndex) { turn = turns[i]; break; }
+      }
+      if (turn && turn.status === 'unintelligible') {
+        liveCaptionAside("— didn't catch that —");
+        live.turnPollBusy = false;
+        finishLiveTurn();
+        return;
+      }
+      if (turn && turn.status === 'replied' &&
+          live.turnPlayedIndex !== live.turnIndex) {
+        live.turnPlayedIndex = live.turnIndex;
+        renderLiveReply(turn);
+        live.turnPollBusy = false;
+        await playLiveTurnReply(turn);
+        finishLiveTurn();
+        return;
+      }
+    }
+  } catch (e) { /* the next tick retries */ }
+  live.turnPollBusy = false;
 }
 // The ONE client close function (§3.4), used by every explicit-close
 // path. finalSeq is captured only after the recorder's stop has
@@ -2092,6 +2355,8 @@ function stopLiveMeter() {
 // ---------------------------------------------------------- polls + tick
 async function pollLiveSession() {
   if (!live || live.dead || live.closing || !live.created) return;
+  // Build 9: a turn post that didn't land retries on this 5s tick.
+  if (live.pendingTurnSeq != null) ensureTurnPosted();
   try {
     var res = await liveApi('GET', '/api/live/sessions/' + live.sessionId);
     if (!res.ok) throw new Error('poll ' + res.status);
@@ -2132,6 +2397,9 @@ setInterval(function () {
       Date.now() - live.outageSince >= 5000) {
     live.outageAsideShown = true;
     liveCaptionAside("Still recording — captions will catch up when the connection's back.");
+  }
+  if (live.handedOver && Date.now() - live.turnPollAt >= 2000) {
+    pollLiveTurn();
   }
 }, 1000);
 setInterval(function () { pollLiveCaptions(); }, 1000);
@@ -2329,7 +2597,8 @@ $('imgOverlay').addEventListener('click', function (ev) {
   if (talkBtn) talkBtn.addEventListener('click', function () {
     unlockAudio();
     if (!live) return;
-    if (live.streaming) closeLiveSession('explicit');
+    if (live.handedOver) return;
+    if (live.streaming) handOverLiveTurn();
     else startLiveTalk();
   });
   var endBtn = $('endBtn');
