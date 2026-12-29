@@ -1637,6 +1637,10 @@ function releaseWakeLock() {
 // caption-less (face set from the create response's captionsEnabled
 // boolean, §15/E-069 — the poll never sets it), A-8 the recovery
 // offer's re-presentation.
+// Build 9 added the turn loop (hand-over, in-session answers).
+// Build 10 removes the manual Stop from that loop: turns hand over
+// on a pause (the VAD block below) and listening resumes on its own
+// after each answer — the phone-call shape of John's original ask.
 var LS_LIVE = 'vn.liveSession';
 var LS_LIVE_SEEN = 'vn.liveOfferSeen';
 var live = null;          // the open session's client state, or null
@@ -1713,8 +1717,8 @@ function renderLiveBand() {
       fmtDur(liveQueueDepth() * 1000));
     return;
   }
-  if (live.streaming) { setLiveBand('', "Live — I'm listening"); return; }
-  if (live.created) { setLiveBand('ready', 'Ready — tap Talk when you are'); return; }
+  if (live.streaming) { setLiveBand('', "Live — I'm listening · I'll answer when you pause"); return; }
+  if (live.created) { setLiveBand('ready', 'Ready — tap Talk, then just talk'); return; }
   setLiveBand('ready', 'Starting the live session…');
 }
 function renderLiveBar() {
@@ -2005,9 +2009,10 @@ async function startLiveTalk() {
   $('liveBackBtn').innerHTML = '&#8249; Thread';
   playRecStartBlip();
   startLiveMeter();
+  startLiveVad();
   acquireWakeLock();
   var tb = $('talkBtn');
-  tb.textContent = '■ Stop — hand over';
+  tb.textContent = '■ Hand over';
   tb.classList.add('talking');
   $('endBtn').textContent = 'End session';
   renderLiveBand();
@@ -2019,7 +2024,7 @@ function stopLiveRecorder() {
   }
 }
 // ---------------------------------------------------------- hand-over (Build 9)
-// "■ Stop — hand over" does NOT end the session: it stops the
+// Handing a turn over does NOT end the session: it stops the
 // recorder with the same settle discipline as close, drains the
 // chunk queue, and posts just this turn (POST …/turn {finalSeq}).
 // The session stays open; Muse's answer plays back inside it
@@ -2027,6 +2032,7 @@ function stopLiveRecorder() {
 async function handOverLiveTurn() {
   if (!live || live.closing || live.dead || !live.created || !live.streaming) return;
   if (live.handedOver) return;
+  stopLiveVad();
   var tb = $('talkBtn');
   tb.disabled = true;
   tb.textContent = 'Muse is answering…';
@@ -2182,6 +2188,14 @@ function finishLiveTurn() {
   }
   renderLiveBand();
   renderLiveBar();
+  // Build 10: the answer is done playing, so the floor is John's
+  // again — listening resumes on its own, no tap. A phone call
+  // doesn't make you press a button to keep talking. End (or the
+  // session cap / reaper) is the only way the session closes.
+  if (live && !live.closing && !live.dead && !live.streaming &&
+      live.created) {
+    startLiveTalk();
+  }
 }
 async function pollLiveTurn() {
   if (!live || !live.handedOver || live.turnPollBusy) return;
@@ -2223,6 +2237,7 @@ async function pollLiveTurn() {
 async function closeLiveSession(source) {
   if (!live || live.closing || !live.created) return;
   live.closing = true;
+  stopLiveVad();
   renderLiveBand();
   $('talkBtn').disabled = true;
   if (live.recorder && live.recorder.state === 'recording') {
@@ -2284,6 +2299,7 @@ function declareLiveDead() {
   live.dead = true;
   live.deadElapsed = fmtDur(liveElapsedMs());
   stopLiveRecorder();
+  stopLiveVad();
   live.streaming = false;
   stopLiveMeter();
   stopLevelMeter();
@@ -2352,6 +2368,99 @@ function stopLiveMeter() {
   var m = $('liveMeter');
   if (m) m.classList.remove('show');
 }
+// ---------------------------------------------------------- live turn VAD (Build 10)
+// [LIVE-VAD-BEGIN]
+// Build 10 removes the manual Stop from the turn loop. John's
+// words for Live were a phone call — he talks, Muse answers, he
+// talks again — and a phone call has no per-turn button. While a
+// turn records, this watcher meters the same stream the recorder
+// uses (its own AnalyserNode tap, the S-5 pattern) and calls the
+// existing handOverLiveTurn() itself when the turn is done:
+//   - speech has actually happened (LIVE_VAD_MIN_SPEECH_MS of
+//     above-threshold level accumulated), AND
+//   - silence has then held for LIVE_VAD_SILENCE_MS, OR
+//   - the turn has run LIVE_VAD_MAX_TURN_MS without a pause.
+// The first LIVE_VAD_ARM_MS after the recorder starts is ignored
+// (the start blip plays into the mic, plus handling noise), so a
+// blip can never pose as a turn. The manual "■ Hand over" tap
+// remains as a fallback for noisy rooms; the normal flow never
+// needs it. If the tap can't be built, the watcher simply never
+// fires and the fallback tap is the flow — no fake detection.
+// The mic is never live while Muse answers or plays: hand-over
+// stops this watcher first, and listening restarts only from
+// finishLiveTurn(), after playback has ended.
+var LIVE_VAD_SILENCE_MS = 1800;    // pause that hands the turn over
+var LIVE_VAD_SPEECH_RMS = 0.02;    // frame level that counts as speech
+var LIVE_VAD_MIN_SPEECH_MS = 600;  // real speech required before a pause counts
+var LIVE_VAD_ARM_MS = 500;         // ignored window right after Talk starts
+var LIVE_VAD_MAX_TURN_MS = 120000; // a turn that never pauses hands over here
+var LIVE_VAD_TICK_MS = 100;
+var liveVad = null;   // {timer, src, an, data, startedAt, speechMs, lastSpeechAt}
+function startLiveVad() {
+  stopLiveVad();
+  if (!live || !stream) return;
+  try {
+    unlockAudio();
+    if (!audioCtx) return;
+    var src = audioCtx.createMediaStreamSource(stream);
+    var an = audioCtx.createAnalyser();
+    an.fftSize = 512;
+    src.connect(an);
+    var vad = {
+      src: src, an: an, data: new Uint8Array(an.fftSize),
+      startedAt: Date.now(), speechMs: 0, lastSpeechAt: 0, timer: 0
+    };
+    liveVad = vad;
+    vad.timer = setInterval(function () { liveVadTick(vad); }, LIVE_VAD_TICK_MS);
+  } catch (e) { liveVad = null; }
+}
+function stopLiveVad() {
+  if (!liveVad) return;
+  if (liveVad.timer) clearInterval(liveVad.timer);
+  try { liveVad.src.disconnect(); } catch (e) {}
+  liveVad = null;
+}
+function liveVadTick(vad) {
+  if (liveVad !== vad) return;
+  // The watcher lives only while a turn is recording. Any other
+  // state — handed over, answering, playing, closing, dead, gone —
+  // retires it; it never runs against a silent or absent mic.
+  if (!live || !live.streaming || live.handedOver || live.turnPlaying ||
+      live.closing || live.dead) {
+    stopLiveVad();
+    return;
+  }
+  var now = Date.now();
+  var elapsed = now - vad.startedAt;
+  if (elapsed >= LIVE_VAD_MAX_TURN_MS) {
+    stopLiveVad();
+    handOverLiveTurn();
+    return;
+  }
+  vad.an.getByteTimeDomainData(vad.data);
+  var sum = 0;
+  for (var i = 0; i < vad.data.length; i++) {
+    var v = (vad.data[i] - 128) / 128;
+    sum += v * v;
+  }
+  var rms = Math.sqrt(sum / vad.data.length);
+  if (elapsed < LIVE_VAD_ARM_MS) {
+    vad.lastSpeechAt = now;   // the blip window never starts the silence clock
+    return;
+  }
+  if (rms >= LIVE_VAD_SPEECH_RMS) {
+    vad.speechMs += LIVE_VAD_TICK_MS;
+    vad.lastSpeechAt = now;
+    return;
+  }
+  if (vad.speechMs >= LIVE_VAD_MIN_SPEECH_MS &&
+      vad.lastSpeechAt &&
+      now - vad.lastSpeechAt >= LIVE_VAD_SILENCE_MS) {
+    stopLiveVad();
+    handOverLiveTurn();
+  }
+}
+// [LIVE-VAD-END]
 // ---------------------------------------------------------- polls + tick
 async function pollLiveSession() {
   if (!live || live.dead || live.closing || !live.created) return;
