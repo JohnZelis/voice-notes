@@ -14,6 +14,18 @@ Space action the pipeline used to call:
   triage-state <id> <state>        ~ setTriageState (flagged|picked_up|done)
   status-note TEXT                 ~ addNote (kind 'status')
   resolve <id> --text TEXT         ~ resolveNote: status bubble + triage done
+  activity <id> TEXT               write the note's activity line (its
+                                   current real step; refused once the
+                                   note is replied)
+  activity-now TEXT [--note-id N]  set the singleton current-activity
+                                   record (follow-on work's live line)
+  activity-clear                   clear the singleton record
+  live-turns <id>                  a live session's turns (metadata +
+                                   transcripts + replies)
+  live-turns-awaiting              turns ready to answer + findings
+  live-turn-claim <id> <idx>       claim one turn (exactly one holder)
+  live-turn-reply <id> <idx> --reply R [--reply-audio FILE]
+                                   answer a turn in-session
 
 Config: --backend-url URL or env VN_BACKEND_URL (required);
         env VN_BACKEND_TOKEN if the backend was deployed with a token.
@@ -100,6 +112,26 @@ def main(argv):
     p.add_argument("id", type=int)
     p.add_argument("--text", required=True)
 
+    p = sub.add_parser("activity")
+    p.add_argument("id", type=int); p.add_argument("text")
+
+    p = sub.add_parser("activity-now")
+    p.add_argument("text"); p.add_argument("--note-id", type=int)
+
+    p = sub.add_parser("activity-clear")
+
+    p = sub.add_parser("live-turns"); p.add_argument("id", type=int)
+
+    p = sub.add_parser("live-turns-awaiting")
+
+    p = sub.add_parser("live-turn-claim")
+    p.add_argument("id", type=int); p.add_argument("idx", type=int)
+
+    p = sub.add_parser("live-turn-reply")
+    p.add_argument("id", type=int); p.add_argument("idx", type=int)
+    p.add_argument("--reply", required=True)
+    p.add_argument("--reply-audio")
+
     args = parser.parse_args(argv[1:])
     if not args.backend_url:
         raise SystemExit("no backend URL: pass --backend-url or set VN_BACKEND_URL")
@@ -145,6 +177,32 @@ def main(argv):
                               {"state": "done"})
         else:
             out = {"ok": True, "note": note}
+    elif args.cmd == "activity":
+        out = client.call("POST", f"/api/notes/{args.id}/activity",
+                          {"activity": args.text})
+    elif args.cmd == "activity-now":
+        payload = {"activity": args.text}
+        if args.note_id is not None:
+            payload["noteId"] = args.note_id
+        out = client.call("POST", "/api/activity", payload)
+    elif args.cmd == "activity-clear":
+        out = client.call("POST", "/api/activity", {"activity": None})
+    elif args.cmd == "live-turns":
+        out = client.call("GET", f"/api/notes/{args.id}/live-turns")
+    elif args.cmd == "live-turns-awaiting":
+        out = client.call("GET", "/api/live-turns-awaiting")
+    elif args.cmd == "live-turn-claim":
+        out = client.call(
+            "POST", f"/api/notes/{args.id}/live-turns/{args.idx}/claim", {})
+    elif args.cmd == "live-turn-reply":
+        payload = {"reply": args.reply}
+        if args.reply_audio:
+            b64, mime = audio_payload(args.reply_audio)
+            payload["replyAudioBase64"] = b64
+            payload["replyAudioMimeType"] = mime
+        out = client.call(
+            "POST", f"/api/notes/{args.id}/live-turns/{args.idx}/reply",
+            payload)
     else:  # pragma: no cover
         raise SystemExit(f"unknown command {args.cmd}")
 

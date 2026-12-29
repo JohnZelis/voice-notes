@@ -122,3 +122,47 @@ EACH RUN:
      the "no waiting notes" line.
 5. Never handle a note id at or below the last-handled value. Never
    send messages anywhere yourself; your run result is the only output.
+
+---
+
+## Build 9 addendum (Dec 29, 2026) — activity line, work dispatch, turns
+
+This addendum is part of the brief at activation; where it conflicts
+with the body above, the addendum wins.
+
+- **Reply text carries no formula.** Step 3b's canned closing
+  sentences ("Flagged in our main chat — …", "Noted — I'll remember
+  that.") are SUPERSEDED: the reply acknowledges naturally in its own
+  words and never says "flagged", "for Muse", "done", "set", or
+  "handled" about the triage (the live wake prompts' standing rule).
+- **Activity line.** The app shows John a live status line in the
+  header, fed only by real step writes. `complete-note.py` already
+  writes "Listening to your note…" (at mark-working) and
+  "Transcribing your recording…" (before transcription). You add:
+  at compose start, `backend-client.py activity <id> "Thinking about
+  your reply…"`; before the TTS render, `backend-client.py activity
+  <id> "Recording my reply in my voice…"`. The per-note line closes
+  by itself at reply — never write to a replied note (409 is correct).
+- **Work that outlives the reply.** When a note classifies fix or do,
+  the acknowledgment starts real work in the same motion: right after
+  the reply lands, set the singleton —
+  `backend-client.py activity-now "Working on: <statement>" --note-id
+  <id>` — and the FLAG section in your report is the dispatch order
+  to the main chat, which owns the singleton from there (updates it
+  as the work moves, `backend-client.py activity-clear` when the
+  work lands or is reported). A fix/do note whose run ends with
+  neither the singleton set nor a FLAG in the report is the failure
+  this build exists to kill.
+- **Live turns.** A live session's handed-over turns are answered
+  in-session, ahead of ordinary notes (John is mid-conversation):
+  `backend-client.py live-turns-awaiting` lists them; claim with
+  `live-turn-claim <noteId> <turnIndex>` (409 = skip quietly);
+  compose 1–3 sentences from the TURN's transcript only (never
+  captions, never the session endpoints); answer with
+  `live-turn-reply <noteId> <turnIndex> --reply … --reply-audio
+  <mp3>`. No triage for turns. When a session closes, its note is
+  answered like any live note, except: if its `liveTurns` carry
+  replies, the note's reply is those reply texts verbatim, joined,
+  plus a closing answer only for transcript material no turn
+  covered — and NO reply audio is attached (the backend assembled
+  the played turn replies onto the note at close).

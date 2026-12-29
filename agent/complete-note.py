@@ -206,6 +206,17 @@ def cold_route(note_id):
 
 
 
+def post_activity(backend, token, note_id, text):
+    """Build 9: report the note's current real step on its activity
+    line. Best-effort by design — the line is a window onto the work,
+    never a gate on it; a failed write is a diag line, not a stop."""
+    try:
+        backend_req("POST", f"{backend}/api/notes/{note_id}/activity",
+                    token, {"activity": text})
+    except Exception as e:
+        diag(f"ACTIVITY_WRITE_FAILED {text!r} {e!r}")
+
+
 def backend_req(method, url, token, payload=None):
     data = None
     headers = {}
@@ -250,6 +261,7 @@ def main(argv):
         backend_req("POST", f"{backend}/api/notes/{note_id}/working", token, {})
     except Exception as e:
         diag(f"MARK_WORKING_FAILED {e!r}")
+    post_activity(backend, token, note_id, "Listening to your note…")
     try:
         _, audio = backend_req("GET", f"{backend}/api/notes/{note_id}/audio", token)
     except Exception as e:
@@ -278,6 +290,7 @@ def main(argv):
                  f"stderr={(r.stderr or b'').decode('utf-8', 'replace')[-300:]}")
             return 3
     diag(f"UPLOADED t={time.time() - t0:.1f}s")
+    post_activity(backend, token, note_id, "Transcribing your recording…")
 
     transcript = poll_transcript(note_id, 20)
     route = "warm"

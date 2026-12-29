@@ -15,6 +15,14 @@ Record shape is the Voice Notes Space's, field for field:
   live session whose record is incomplete, marked on its face) and
   liveProvenance (the session's assembly record: received sequence
   set, gaps, duplicates discarded, reorderings corrected).
+  Build 9 (Dec 29, 2026) adds: live turns — a handed-over turn inside
+  an open live session is its own record (live_turns: its audio, the
+  sidecar's transcript, the answering worker's reply and reply audio),
+  answered in-session through the same claim/reply discipline as
+  notes; and the activity line — a per-note activity/activityAt pair
+  (the answering agent's current real step, mirroring the Space's
+  setActivity) plus a singleton current-activity record so work that
+  outlives a note's reply stays visible in the app.
   Pictures (Build 5, Dec 27, 2026) add: replyImageMime, replyImageAt,
   replyImageWidth, replyImageHeight, hasReplyImage — a reply may carry
   one picture inline, and a kind 'image' note is a picture sent as
@@ -198,6 +206,59 @@ def init_db():
         # client's synced heard set — union-merged on every sync,
         # never replaced (Skeptic C2: heard is monotonic, and a fresh
         # copy must be able to adopt this history back).
+        # Migration for stores created before Build 9 (Dec 29, 2026):
+        # the per-note activity line — activity/activity_at, mirroring
+        # the Space's schema (server/src/schema.ts): the answering
+        # agent's current step, written via POST /api/notes/:id/
+        # activity while the note is in flight; the write is refused
+        # once the note is replied (its activity line is closed).
+        # Additive only — old rows keep NULLs, old code ignores both.
+        for col in ("activity", "activity_at"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE notes ADD COLUMN {col} TEXT")
+        # Build 9: live turns. One row per handed-over turn of a live
+        # session: the turn's assembled audio (a file beside the
+        # record), the sidecar's transcript of that turn, and the
+        # answering worker's reply + reply audio. The session's note
+        # remains the record of the whole conversation; turns are how
+        # it was answered while it was still happening.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS live_turns (
+                id INTEGER PRIMARY KEY,
+                note_id INTEGER NOT NULL,
+                turn_index INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'awaiting',
+                created_at TEXT NOT NULL,
+                claimed_at TEXT,
+                duration_ms INTEGER,
+                mime_type TEXT,
+                final_seq INTEGER,
+                transcript TEXT,
+                transcript_source TEXT,
+                transcript_at TEXT,
+                reply TEXT,
+                replied_at TEXT,
+                reply_audio_at TEXT,
+                UNIQUE(note_id, turn_index)
+            )
+            """
+        )
+        # Build 9: the singleton current-activity record — what Muse
+        # is doing NOW, including follow-on work that outlives the
+        # note that asked for it (the per-note line closes at reply;
+        # this one is written and cleared by whichever agent is doing
+        # the work). Exactly one row, id = 1, created lazily.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS current_activity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                activity TEXT,
+                activity_at TEXT,
+                note_id INTEGER
+            )
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -237,6 +298,60 @@ def find_image_file(note_id):
         if name.startswith(f"reply-image-{note_id}."):
             return os.path.join(IMAGES_DIR, name)
     return None
+
+
+# Build 9: live-turn audio files. The turn's own audio is
+# turn-<noteId>-<turnIndex>.<ext>; the worker's reply audio for the
+# turn is turnreply-<noteId>-<turnIndex>.<ext>. Neither prefix can
+# collide with find_file's "note-<id>." / "reply-<id>." lookups.
+def turn_audio_path(note_id, turn_index, mime):
+    return os.path.join(
+        AUDIO_DIR, f"turn-{note_id}-{turn_index}.{ext_for(mime, 'wav')}")
+
+
+def turn_reply_audio_path(note_id, turn_index, mime):
+    return os.path.join(
+        AUDIO_DIR,
+        f"turnreply-{note_id}-{turn_index}.{ext_for(mime, 'mp3')}")
+
+
+def find_turn_file(prefix, note_id, turn_index):
+    if not os.path.isdir(AUDIO_DIR):
+        return None
+    head = f"{prefix}-{note_id}-{turn_index}."
+    for name in os.listdir(AUDIO_DIR):
+        if name.startswith(head):
+            return os.path.join(AUDIO_DIR, name)
+    return None
+
+
+def row_to_turn(row):
+    return {
+        "noteId": row["note_id"],
+        "turnIndex": row["turn_index"],
+        "status": row["status"],
+        "createdAt": row["created_at"],
+        "claimedAt": row["claimed_at"],
+        "durationMs": row["duration_ms"],
+        "finalSeq": row["final_seq"],
+        "transcript": row["transcript"],
+        "transcriptSource": row["transcript_source"],
+        "transcriptAt": row["transcript_at"],
+        "reply": row["reply"],
+        "repliedAt": row["replied_at"],
+        "replyAudioAt": row["reply_audio_at"],
+        "hasReplyAudio": bool(
+            find_turn_file("turnreply", row["note_id"],
+                           row["turn_index"])),
+    }
+
+
+def turns_for_note(note_id):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM live_turns WHERE note_id = ?"
+            " ORDER BY turn_index", (note_id,)).fetchall()
+    return [row_to_turn(r) for r in rows]
 
 
 def image_dimensions(data, mime):
@@ -387,6 +502,18 @@ def row_to_note(row):
         ),
         "reply": row["reply"],
         "statusText": row["status_text"],
+        # Build 9: the per-note activity line (see init_db). Present
+        # on every note; NULL unless an agent has reported a step.
+        "activity": row["activity"],
+        "activityAt": row["activity_at"],
+        # Build 9: a live session's turns ride its note serialization
+        # — the close-time writer composes the note's reply from them
+        # (the replies as actually played), and the thread's record
+        # shows how the session was answered. Other kinds carry an
+        # empty list.
+        "liveTurns": (
+            turns_for_note(row["id"]) if row["kind"] == "live" else []
+        ),
         "partial": bool(row["partial"]),
         "liveProvenance": (
             json.loads(row["live_provenance"])
@@ -495,8 +622,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(401, "bad or missing token")
         if parts == ["api", "push", "vapid-key"]:
             return self._send_json(200, {"publicKey": VAPID_PUBLIC_KEY})
+        if parts == ["api", "activity"]:
+            return self._get_activity()
         if parts == ["api", "live-awaiting"]:
             return self._live_awaiting()
+        if parts == ["api", "live-turns-awaiting"]:
+            return self._live_turns_awaiting()
+        if parts == ["api", "live-turns-pending"]:
+            return self._live_turns_pending()
+        if len(parts) == 4 and parts[:2] == ["api", "notes"] \
+                and parts[3] == "live-turns":
+            return self._list_turns(parts[2])
+        if len(parts) == 6 and parts[:2] == ["api", "notes"] \
+                and parts[3] == "live-turns" and parts[5] == "audio":
+            return self._get_turn_audio(parts[2], parts[4])
+        if len(parts) == 6 and parts[:2] == ["api", "notes"] \
+                and parts[3] == "live-turns" \
+                and parts[5] == "reply-audio":
+            return self._get_turn_reply_audio(parts[2], parts[4])
         if len(parts) == 4 and parts[:3] == ["api", "live", "sessions"]:
             return self._proxy_live("GET", "/live/sessions/" + parts[3],
                                     None, None, 10)
@@ -559,6 +702,30 @@ class Handler(BaseHTTPRequestHandler):
                 return self._proxy_live(
                     "POST", "/live/sessions/" + sid + "/close", body,
                     "application/json", 30)
+            if len(parts) == 5 and parts[4] == "turn":
+                # Build 9: the hand-over. The live service assembles
+                # the turn and lands it on the backend as a live_turns
+                # row; the proxy stays dumb, as with close.
+                body = self._read_body()
+                if body is None:
+                    return self._error(413, "request too large")
+                return self._proxy_live(
+                    "POST", "/live/sessions/" + sid + "/turn", body,
+                    "application/json", 30)
+            return self._error(404, "not found")
+        if parts == ["api", "activity"]:
+            return self._post_activity()
+        if len(parts) == 6 and parts[:2] == ["api", "notes"] \
+                and parts[3] == "live-turns":
+            action = parts[5]
+            if action == "claim":
+                return self._live_turn_claim(parts[2], parts[4])
+            if action == "reply":
+                return self._live_turn_reply(parts[2], parts[4])
+            if action == "transcript":
+                return self._live_turn_transcript(parts[2], parts[4])
+            if action == "no-intelligible":
+                return self._live_turn_no_intelligible(parts[2], parts[4])
             return self._error(404, "not found")
         if parts == ["api", "status-notes"]:
             return self._create_status_note()
@@ -574,6 +741,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._push_unsubscribe()
         if len(parts) == 4 and parts[:2] == ["api", "notes"]:
             action = parts[3]
+            if action == "activity":
+                return self._post_note_activity(parts[2])
+            if action == "live-turns":
+                return self._create_live_turn(parts[2])
             if action == "working":
                 return self._mark_working(parts[2])
             if action == "live-close":
@@ -1051,8 +1222,60 @@ class Handler(BaseHTTPRequestHandler):
                  json.dumps(provenance), payload.get("statusText"),
                  row["id"]),
             )
+        # Build 9 (Pass 6): if the session was answered in turns, the
+        # note's reply audio is those replies as actually played —
+        # the turn reply audios concatenated in turn order. The reply
+        # TEXT is not set here: the note still travels the standing
+        # path (sidecar transcript, live-awaiting, one claim, one
+        # reply POST carrying the played replies' text + triage).
+        # Concatenation is byte-level and only attempted when every
+        # turn reply audio shares one format; a mixed set leaves the
+        # note without assembled audio rather than a corrupt file
+        # (the per-turn audios stay on their turn records either way).
+        self._assemble_turn_reply_audio(row["id"])
         row = self._fetch_row(note_id)
         return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    def _assemble_turn_reply_audio(self, note_id):
+        with db() as conn:
+            turns = conn.execute(
+                "SELECT * FROM live_turns WHERE note_id = ?"
+                " AND status = 'replied' ORDER BY turn_index",
+                (note_id,)).fetchall()
+        paths = []
+        for t in turns:
+            p = find_turn_file("turnreply", note_id, t["turn_index"])
+            if p:
+                paths.append(p)
+        if not paths:
+            return
+        exts = {p.rsplit(".", 1)[-1].lower() for p in paths}
+        if len(exts) != 1:
+            return
+        mime = {
+            "mp3": "audio/mpeg", "m4a": "audio/mp4",
+            "webm": "audio/webm", "ogg": "audio/ogg",
+            "wav": "audio/wav",
+        }.get(exts.pop())
+        if mime is None:
+            return
+        data = b""
+        for p in paths:
+            with open(p, "rb") as f:
+                data += f.read()
+        old = find_file("reply", note_id)
+        if old:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        with open(reply_audio_path(note_id, mime), "wb") as f:
+            f.write(data)
+        with db() as conn:
+            conn.execute(
+                "UPDATE notes SET reply_audio_at = ? WHERE id = ?",
+                (now_iso(), note_id),
+            )
 
     # -- Build 8: the live proxy (§1) ------------------------------------
     def _proxy_live(self, method, path, body, content_type, timeout,
@@ -1170,6 +1393,352 @@ class Handler(BaseHTTPRequestHandler):
                                     " without a transcript")
         row = self._fetch_row(note_id)
         return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    # -- Build 9: the activity line ------------------------------------
+    # The Space's setActivity, ported: the agent working a note writes
+    # its current REAL step; the page never invents one. The per-note
+    # line closes at reply (the Space's rule, kept); follow-on work
+    # rides the singleton below, which any working agent may write
+    # and clear.
+    def _post_note_activity(self, note_id):
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        if row["status"] == "replied":
+            return self._error(
+                409, "note already replied — its activity line is closed")
+        payload = self._read_json()
+        activity = (payload or {}).get("activity")
+        if not isinstance(activity, str) or not activity.strip():
+            return self._error(400, "activity required")
+        if len(activity) > 200:
+            return self._error(400, "activity over the 200-char cap")
+        with db() as conn:
+            conn.execute(
+                "UPDATE notes SET activity = ?, activity_at = ?"
+                " WHERE id = ?",
+                (activity, now_iso(), row["id"]),
+            )
+        row = self._fetch_row(note_id)
+        return self._send_json(200, {"ok": True, "note": row_to_note(row)})
+
+    def _get_activity(self):
+        with db() as conn:
+            row = conn.execute(
+                "SELECT * FROM current_activity WHERE id = 1").fetchone()
+        if row is None:
+            return self._send_json(200, {
+                "ok": True, "activity": None, "activityAt": None,
+                "noteId": None})
+        return self._send_json(200, {
+            "ok": True, "activity": row["activity"],
+            "activityAt": row["activity_at"], "noteId": row["note_id"]})
+
+    def _post_activity(self):
+        # Set-or-clear in one door: a non-empty activity string sets
+        # the singleton (with an optional originating note id);
+        # anything else — null, missing, empty — clears it. Clearing
+        # is the landing act: work that is done or reported stops
+        # claiming the line.
+        payload = self._read_json()
+        if payload is None:
+            return self._error(400, "JSON body required")
+        activity = payload.get("activity")
+        note_id = payload.get("noteId")
+        if not isinstance(note_id, int) or isinstance(note_id, bool):
+            note_id = None
+        with db() as conn:
+            if isinstance(activity, str) and activity.strip():
+                if len(activity) > 200:
+                    return self._error(
+                        400, "activity over the 200-char cap")
+                conn.execute(
+                    "INSERT INTO current_activity (id, activity,"
+                    " activity_at, note_id) VALUES (1, ?, ?, ?)"
+                    " ON CONFLICT(id) DO UPDATE SET activity ="
+                    " excluded.activity, activity_at ="
+                    " excluded.activity_at, note_id = excluded.note_id",
+                    (activity, now_iso(), note_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO current_activity (id, activity,"
+                    " activity_at, note_id) VALUES (1, NULL, NULL, NULL)"
+                    " ON CONFLICT(id) DO UPDATE SET activity = NULL,"
+                    " activity_at = NULL, note_id = NULL")
+        return self._get_activity()
+
+    # -- Build 9: live turns --------------------------------------------
+    def _fetch_turn(self, note_id, turn_index):
+        try:
+            nid, idx = int(note_id), int(turn_index)
+        except (TypeError, ValueError):
+            return None
+        with db() as conn:
+            return conn.execute(
+                "SELECT * FROM live_turns WHERE note_id = ?"
+                " AND turn_index = ?", (nid, idx)).fetchone()
+
+    def _create_live_turn(self, note_id):
+        # The live service lands a handed-over turn on the session's
+        # note: the turn's assembled audio + its place in the session.
+        # Fenced like live-close: a turn lands once — a second create
+        # for the same (note, turn) is a 409 and changes nothing,
+        # which is what makes the client's hand-over retry safe.
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        if row["kind"] != "live":
+            return self._error(400, "note is not a live session")
+        payload = self._read_json()
+        if payload is None or not payload.get("audioBase64"):
+            return self._error(400, "audioBase64 required")
+        turn_index = payload.get("turnIndex")
+        if not isinstance(turn_index, int) or isinstance(
+                turn_index, bool) or turn_index < 0:
+            return self._error(400, "turnIndex (int >= 0) required")
+        try:
+            data = base64.b64decode(payload["audioBase64"])
+        except (ValueError, TypeError):
+            return self._error(400, "audioBase64 not decodable")
+        if self._fetch_turn(row["id"], turn_index) is not None:
+            return self._error(409, "turn already recorded")
+        mime = payload.get("mimeType") or "audio/wav"
+        duration = payload.get("durationMs")
+        duration_ms = (
+            int(duration) if isinstance(duration, (int, float)) else None)
+        final_seq = payload.get("finalSeq")
+        if not isinstance(final_seq, int) or isinstance(final_seq, bool):
+            final_seq = None
+        with open(turn_audio_path(row["id"], turn_index, mime), "wb") as f:
+            f.write(data)
+        try:
+            with db() as conn:
+                conn.execute(
+                    "INSERT INTO live_turns (note_id, turn_index,"
+                    " status, created_at, duration_ms, mime_type,"
+                    " final_seq) VALUES (?, ?, 'awaiting', ?, ?, ?, ?)",
+                    (row["id"], turn_index, now_iso(), duration_ms, mime,
+                     final_seq),
+                )
+        except sqlite3.IntegrityError:
+            return self._error(409, "turn already recorded")
+        turn = self._fetch_turn(row["id"], turn_index)
+        return self._send_json(
+            201, {"ok": True, "turn": row_to_turn(turn)})
+
+    def _list_turns(self, note_id):
+        row = self._fetch_row(note_id)
+        if row is None:
+            return self._error(404, "no such note")
+        return self._send_json(
+            200, {"ok": True, "turns": turns_for_note(row["id"])})
+
+    def _live_turns_pending(self):
+        # The sidecar's doorbell: turns whose audio has landed and
+        # whose transcript has not — the turn mirror of its notes
+        # filter. Record fields only, no audio, no text.
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM live_turns WHERE status = 'awaiting'"
+                " ORDER BY note_id, turn_index").fetchall()
+        return self._send_json(200, {
+            "ok": True, "count": len(rows),
+            "turns": [{
+                "noteId": r["note_id"], "turnIndex": r["turn_index"],
+                "createdAt": r["created_at"],
+                "durationMs": r["duration_ms"],
+            } for r in rows]})
+
+    def _live_turns_awaiting(self):
+        # The answering worker's doorbell for turns, in _live_
+        # awaiting's shape: transcribed turns with no reply, oldest
+        # first, plus the stuck-claim finding (a turn claimed more
+        # than 5 minutes ago with no reply — surfaced, never silently
+        # re-claimed).
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM live_turns WHERE status = 'transcribed'"
+                " AND transcript IS NOT NULL AND reply IS NULL"
+                " ORDER BY note_id, turn_index").fetchall()
+            claimed = conn.execute(
+                "SELECT * FROM live_turns WHERE status = 'claimed'"
+                " AND reply IS NULL").fetchall()
+        now = datetime.now(timezone.utc)
+        findings = []
+        for r in claimed:
+            try:
+                at = datetime.fromisoformat(
+                    (r["claimed_at"] or "").replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if (now - at).total_seconds() > 300:
+                findings.append({
+                    "noteId": r["note_id"], "turnIndex": r["turn_index"],
+                    "kind": "turn-claimed-stale"})
+        return self._send_json(200, {
+            "ok": True, "count": len(rows),
+            "turns": [row_to_turn(r) for r in rows],
+            "findings": findings})
+
+    def _live_turn_claim(self, note_id, turn_index):
+        # _live_claim's discipline, one conditional UPDATE: exactly
+        # one worker can hold a turn, so exactly one answer is ever
+        # composed for it.
+        turn = self._fetch_turn(note_id, turn_index)
+        if turn is None:
+            return self._error(404, "no such turn")
+        with db() as conn:
+            cur = conn.execute(
+                "UPDATE live_turns SET status = 'claimed',"
+                " claimed_at = ? WHERE note_id = ? AND turn_index = ?"
+                " AND status = 'transcribed'"
+                " AND transcript IS NOT NULL AND reply IS NULL",
+                (now_iso(), turn["note_id"], turn["turn_index"]))
+            claimed = cur.rowcount
+        if claimed == 0:
+            return self._error(409, "turn is not claimable")
+        turn = self._fetch_turn(note_id, turn_index)
+        return self._send_json(200, {"ok": True, "turn": row_to_turn(turn)})
+
+    def _live_turn_transcript(self, note_id, turn_index):
+        # The sidecar's one write for a turn, fenced exactly like the
+        # note transcript's: only into an empty field on an awaiting
+        # turn; a second write is a 409 and changes nothing.
+        turn = self._fetch_turn(note_id, turn_index)
+        if turn is None:
+            return self._error(404, "no such turn")
+        payload = self._read_json()
+        transcript = (payload or {}).get("transcript")
+        if not isinstance(transcript, str) or not transcript.strip():
+            return self._error(400, "transcript required")
+        with db() as conn:
+            cur = conn.execute(
+                "UPDATE live_turns SET transcript = ?,"
+                " transcript_source = 'sidecar', transcript_at = ?,"
+                " status = 'transcribed' WHERE note_id = ?"
+                " AND turn_index = ? AND transcript IS NULL"
+                " AND status = 'awaiting'",
+                (transcript, now_iso(), turn["note_id"],
+                 turn["turn_index"]))
+            if cur.rowcount == 0:
+                return self._error(409, "transcript already set")
+        turn = self._fetch_turn(note_id, turn_index)
+        return self._send_json(200, {"ok": True, "turn": row_to_turn(turn)})
+
+    def _live_turn_no_intelligible(self, note_id, turn_index):
+        # The sidecar's empty result on a turn is a handled outcome,
+        # landed by one conditional UPDATE — the turn mirror of
+        # _no_intelligible. The client reads the state and hands the
+        # turn back to John ("didn't catch that") instead of an
+        # answer composed from nothing.
+        turn = self._fetch_turn(note_id, turn_index)
+        if turn is None:
+            return self._error(404, "no such turn")
+        with db() as conn:
+            cur = conn.execute(
+                "UPDATE live_turns SET status = 'unintelligible'"
+                " WHERE note_id = ? AND turn_index = ?"
+                " AND status = 'awaiting' AND transcript IS NULL",
+                (turn["note_id"], turn["turn_index"]))
+            moved = cur.rowcount
+        if moved == 0:
+            return self._error(409, "turn is not an awaiting turn"
+                                    " without a transcript")
+        turn = self._fetch_turn(note_id, turn_index)
+        return self._send_json(200, {"ok": True, "turn": row_to_turn(turn)})
+
+    def _live_turn_reply(self, note_id, turn_index):
+        # The worker's answer to a turn. Exactly-once by the same
+        # conditional-write discipline as _post_reply. Deliberately
+        # NOT a push trigger (§1.4's choke point): the reply is
+        # played inside the live session the phone is already
+        # watching; the note's own reply at close is the buzz-worthy
+        # landing.
+        turn = self._fetch_turn(note_id, turn_index)
+        if turn is None:
+            return self._error(404, "no such turn")
+        payload = self._read_json()
+        reply = (payload or {}).get("reply")
+        if not isinstance(reply, str) or not reply.strip():
+            return self._error(400, "reply required")
+        replied = now_iso()
+        with db() as conn:
+            cur = conn.execute(
+                "UPDATE live_turns SET reply = ?, replied_at = ?,"
+                " status = 'replied' WHERE note_id = ?"
+                " AND turn_index = ? AND reply IS NULL"
+                " AND status IN ('transcribed', 'claimed')",
+                (reply, replied, turn["note_id"], turn["turn_index"]))
+            if cur.rowcount == 0:
+                return self._error(409, "turn already replied")
+        audio_b64 = payload.get("replyAudioBase64")
+        if audio_b64:
+            try:
+                data = base64.b64decode(audio_b64)
+            except (ValueError, TypeError):
+                data = None
+            if data:
+                old = find_turn_file(
+                    "turnreply", turn["note_id"], turn["turn_index"])
+                if old:
+                    try:
+                        os.remove(old)
+                    except OSError:
+                        pass
+                path = turn_reply_audio_path(
+                    turn["note_id"], turn["turn_index"],
+                    payload.get("replyAudioMimeType") or "audio/mpeg")
+                with open(path, "wb") as f:
+                    f.write(data)
+                with db() as conn:
+                    conn.execute(
+                        "UPDATE live_turns SET reply_audio_at = ?"
+                        " WHERE note_id = ? AND turn_index = ?",
+                        (replied, turn["note_id"], turn["turn_index"]))
+        turn = self._fetch_turn(note_id, turn_index)
+        return self._send_json(200, {"ok": True, "turn": row_to_turn(turn)})
+
+    def _get_turn_audio(self, note_id, turn_index):
+        # The sidecar's fetch for a turn, with _get_audio's expiry
+        # discipline: turn audio is session audio, kept 30 days.
+        note = self._fetch_row(note_id)
+        turn = self._fetch_turn(note_id, turn_index)
+        if note is None or turn is None:
+            return self._error(404, "no such turn")
+        if is_expired(note["created_at"]):
+            stale = find_turn_file("turn", turn["note_id"],
+                                   turn["turn_index"])
+            if stale:
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
+            return self._error(410, "audio expired (kept 30 days)")
+        path = find_turn_file("turn", turn["note_id"], turn["turn_index"])
+        if not path:
+            return self._error(404, "no turn audio stored")
+        with open(path, "rb") as f:
+            data = f.read()
+        return self._send_bytes(200, data, turn["mime_type"])
+
+    def _get_turn_reply_audio(self, note_id, turn_index):
+        # The client's in-session playback fetch for a turn reply.
+        turn = self._fetch_turn(note_id, turn_index)
+        if turn is None:
+            return self._error(404, "no such turn")
+        path = find_turn_file("turnreply", turn["note_id"],
+                              turn["turn_index"])
+        if not path:
+            return self._error(404, "no turn reply audio stored")
+        with open(path, "rb") as f:
+            data = f.read()
+        mime = {
+            "mp3": "audio/mpeg", "m4a": "audio/mp4",
+            "webm": "audio/webm", "ogg": "audio/ogg",
+            "wav": "audio/wav",
+        }.get(path.rsplit(".", 1)[-1], "audio/mpeg")
+        return self._send_bytes(200, data, mime)
 
     def _create_status_note(self):
         payload = self._read_json()
